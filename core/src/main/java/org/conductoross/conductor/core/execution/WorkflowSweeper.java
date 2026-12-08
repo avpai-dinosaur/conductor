@@ -233,9 +233,12 @@ public class WorkflowSweeper extends LifecycleAwareComponent {
                                                     (now - task.getWaitTimeout()));
                                             Assert.reachable(
                                                     "the sweeper requeued a task missing from its queue",
-                                                    JsonNodeFactory.instance.objectNode()
+                                                    JsonNodeFactory.instance
+                                                            .objectNode()
                                                             .put("taskId", task.getTaskId())
-                                                            .put("status", task.getStatus().name()));
+                                                            .put(
+                                                                    "status",
+                                                                    task.getStatus().name()));
                                             Monitors.recordQueueMessageRepushFromRepairService(
                                                     task.getTaskDefName());
                                             // Another repair path can restore the message between

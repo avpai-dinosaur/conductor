@@ -420,7 +420,8 @@ public class PostgresQueueDAO extends PostgresBaseDAO implements QueueDAO {
                         if (unacked > 0) {
                             Assert.reachable(
                                     "the unack sweep released a message nobody acknowledged",
-                                    JsonNodeFactory.instance.objectNode()
+                                    JsonNodeFactory.instance
+                                            .objectNode()
                                             .put("queue", queueName)
                                             .put("count", unacked));
                         }

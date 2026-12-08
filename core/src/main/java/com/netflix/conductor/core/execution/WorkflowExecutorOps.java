@@ -1031,7 +1031,8 @@ public class WorkflowExecutorOps implements WorkflowExecutor {
             // Task was already updated....
             Assert.reachable(
                     "a task update arrived after the task had finished",
-                    JsonNodeFactory.instance.objectNode()
+                    JsonNodeFactory.instance
+                            .objectNode()
                             .put("taskId", task.getTaskId())
                             .put("status", task.getStatus().name()));
             queueDAO.remove(taskQueueName, taskResult.getTaskId());
@@ -1050,7 +1051,8 @@ public class WorkflowExecutorOps implements WorkflowExecutor {
             // Workflow is in terminal state
             Assert.reachable(
                     "a task update arrived after its workflow had ended",
-                    JsonNodeFactory.instance.objectNode()
+                    JsonNodeFactory.instance
+                            .objectNode()
                             .put("taskId", task.getTaskId())
                             .put("workflowStatus", workflowInstance.getStatus().name()));
             queueDAO.remove(taskQueueName, taskResult.getTaskId());
