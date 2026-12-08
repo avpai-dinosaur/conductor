@@ -61,6 +61,7 @@ dc logs --no-color driver > "$out/driver.log" 2>&1 || true
 dc logs --no-color conductor1 > "$out/conductor1.log" 2>&1 || true
 dc logs --no-color conductor2 > "$out/conductor2.log" 2>&1 || true
 dc ps -a > "$out/ps.txt"
+dc down -v >/dev/null 2>&1 || true
 echo "output in $out"
 
 echo "--- assertions that would fail in a run:"
