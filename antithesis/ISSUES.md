@@ -418,3 +418,283 @@ unrelated request fails after 30 s instead.)
 
 </p>
 </details>
+
+---
+
+# A decide that ends a workflow drops the task timeouts it applied in the same pass: the workflow is TIMED_OUT or FAILED with a task still IN_PROGRESS
+
+every task of a finished workflow is finished
+
+`DeciderService.decide` marks timed-out tasks in memory (`timeoutTask`, `DeciderService.java:219`;
+the task goes to `outcome.tasksToBeUpdated`, `:236`) and keeps evaluating the remaining pending
+tasks. If a later task in the same pass has no retries left, `retry` throws
+`TerminateWorkflowException` (`:561`). `decideOnce` catches it (`WorkflowExecutorOps.java:1923`)
+and calls `terminate(workflow, twe)` (`:2794`), which saves only `twe.getTask()` (`:2816`) before
+`terminateWorkflow`. `outcome.tasksToBeUpdated` is never saved (that happens only on the normal
+path, `:1872`), and `cancelNonTerminalTasks` skips the first task because it is already terminal
+**in memory**. So the stored task stays `IN_PROGRESS` in a workflow that is `TIMED_OUT` (or
+`FAILED`), forever. Its worker's later completion is acknowledged with 200 and ignored
+("Workflow ... has already finished execution").
+
+The same partial save happens when a decide throws after scheduling a retry (e.g. `scheduleTask`
+or `updateTasks` fails on a transient database error): the older attempt keeps `retried=false`
+and `IN_PROGRESS`, and the next decide repeats the timeout in memory before ending the workflow.
+
+No faults are needed: two branches of a fork that time out in the same decide, the first with a
+retry left and the second without, are enough.
+
+## Reproduction
+
+```python
+#!/usr/bin/env python3
+# usage: timeout_race.py BASE_URL [ATTEMPTS]
+import json, sys, time, urllib.error, urllib.request
+
+BASE = sys.argv[1].rstrip("/")
+ATTEMPTS = int(sys.argv[2]) if len(sys.argv) > 2 else 5
+
+def call(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(BASE + path, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+# Branch a may retry once, branch b may not; both time out 2 s after a worker takes them.
+call("POST", "/api/metadata/taskdefs", [
+    {"name": "to_a", "retryCount": 1, "retryDelaySeconds": 0, "timeoutSeconds": 60,
+     "responseTimeoutSeconds": 2, "timeoutPolicy": "RETRY", "ownerEmail": "repro@example.com"},
+    {"name": "to_b", "retryCount": 0, "timeoutSeconds": 60,
+     "responseTimeoutSeconds": 2, "timeoutPolicy": "RETRY", "ownerEmail": "repro@example.com"}])
+call("PUT", "/api/metadata/workflow", [{
+    "name": "to_fork", "version": 1, "schemaVersion": 2, "ownerEmail": "repro@example.com",
+    "tasks": [{"name": "fork", "taskReferenceName": "fork", "type": "FORK_JOIN",
+               "forkTasks": [[{"name": "to_a", "taskReferenceName": "a", "type": "SIMPLE"}],
+                             [{"name": "to_b", "taskReferenceName": "b", "type": "SIMPLE"}]]},
+              {"name": "join", "taskReferenceName": "join", "type": "JOIN", "joinOn": ["a", "b"]}]}])
+
+def take(task_type, wf_id):
+    while True:
+        status, text = call("GET", f"/api/tasks/poll/{task_type}?workerid=repro")
+        if status == 200 and text and json.loads(text)["workflowInstanceId"] == wf_id:
+            return
+        time.sleep(0.05)
+
+bad = 0
+for i in range(ATTEMPTS):
+    wf_id = call("POST", "/api/workflow/to_fork?version=1", {})[1]
+    take("to_a", wf_id)   # a worker takes both branches and never answers
+    take("to_b", wf_id)
+    for _ in range(120):
+        wf = json.loads(call("GET", f"/api/workflow/{wf_id}?includeTasks=true")[1])
+        if wf["status"] != "RUNNING":
+            break
+        time.sleep(0.5)
+    tasks = [(t["referenceTaskName"], t["retryCount"], t["status"]) for t in wf["tasks"]]
+    print(f"attempt {i}: workflow {wf_id} {wf['status']} tasks={tasks}")
+    bad += wf["status"] != "RUNNING" and any(t[2] in ("SCHEDULED", "IN_PROGRESS") for t in tasks)
+print(f"{bad}/{ATTEMPTS} finished workflows kept unfinished tasks")
+```
+
+```text
+attempt 0: workflow 02eae9de-... TIMED_OUT tasks=[('fork', 0, 'COMPLETED'), ('a', 0, 'TIMED_OUT'), ('b', 0, 'TIMED_OUT'), ('join', 0, 'CANCELED'), ('a', 1, 'CANCELED')]
+attempt 1: workflow d9b7012c-... TIMED_OUT tasks=[('fork', 0, 'COMPLETED'), ('a', 0, 'IN_PROGRESS'), ('b', 0, 'TIMED_OUT'), ('join', 0, 'CANCELED')]
+...
+3/5 finished workflows kept unfinished tasks
+```
+
+(Attempt 0 is the other order: the two timeouts were handled in separate decides.)
+
+## Details
+
+* Antithesis run: [`b8a5f6efe2ce16181d566352ee24affb-69-0`](https://orbitinghail.antithesis.com/run?run_id=b8a5f6efe2ce16181d566352ee24affb-69-0)
+* Input hash: `-2945283267126372025`
+* vtime: `330.4675374291837`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* Representative: `aw_fork` `0a574b2f-...`. At vtime 252.58 the conductor1 sweeper logged "Execution terminated of workflow ... TerminateWorkflowException: Task df76ec6f ... TIMED_OUT ... responseTimeout" from `DeciderService.decide`'s retry; in the same pass branch `f3` (`b34dda9a`, earlier by seq, retries left) had been timed out in memory. The workflow ended `TIMED_OUT` with `f3` `IN_PROGRESS`; at 308.13 the worker's `COMPLETED` for `b34dda9a` got 200 and was ignored. Properties failed at 330.47: `every task of a finished workflow is finished` and `an acknowledged task completion is never undone`.
+* Partial-save variant: hash `-6692477749939064295` vtime `442.31` (`aw_linear` `15dc3c08-...`): a sweep's `updateTasks` failed on a Hikari timeout after queueing the retry `t1#2`, leaving `t1#1` `IN_PROGRESS`; the next decide ended the workflow `TIMED_OUT` with `t1#1` still open.
+* A transient database error in `scheduleTask` also ends the workflow `FAILED` (hash `1866491176821412312` vtime `276.65`); conductor-oss/conductor#1857 (open) proposes retrying the decide instead, but not the missing save above.
+
+</p>
+</details>
+
+---
+
+# A JOIN whose postpone fails is hidden for an hour: its workflow stalls with every branch completed
+
+every workflow finishes once faults stop
+
+`AsyncSystemTaskExecutor.execute` reserves an in-progress JOIN's queue message for
+`responseTimeoutSeconds + 1` seconds before evaluating it (`reserveInflightMessage`); a JOIN has
+`responseTimeoutSeconds = 0`, so that is `TaskDef.ONE_HOUR + 1` = 3601 s. If the JOIN is not done,
+it then calls `queueDAO.postpone`, which for Postgres is the default remove-then-push
+(`QueueDAO.java:188`). When the `remove` throws (here: Hikari "Connection is not available" during
+a network fault), the exception is only logged ("Error executing system task - JOIN, with id: ..."),
+and the message stays reserved with `deliver_on = now + 3601 s`. Nothing brings it back sooner: the
+unack sweep only looks at popped messages, the sweeper's repair skips the JOIN because
+`containsMessage` is true, and a standard workflow's decide does not wake JOINs. So the workflow
+stays `RUNNING`, with every branch `COMPLETED`, for an hour. A server dying between the reserve and
+the postpone has the same effect.
+
+Already addressed upstream by conductor-oss/conductor#1857 (open, not merged): "JOIN and
+`PULL_WORKFLOW_MESSAGES` hold their queue message only briefly". Reported here with run evidence;
+no separate upstream issue exists.
+
+## Details
+
+* Antithesis run: [`b8a5f6efe2ce16181d566352ee24affb-69-0`](https://orbitinghail.antithesis.com/run?run_id=b8a5f6efe2ce16181d566352ee24affb-69-0)
+* Input hash: `7353653974649523189`
+* vtime: `393.344`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* `aw_fork` `719487ba-...`, JOIN `4b97267e-...` (tied to the workflow by conductor2's "Error updating task: 4b97267e-... in workflow: 719487ba-..." at vtime 72.62). At 116.39 conductor1 logged "Error executing system task - JOIN, with id: 4b97267e-..." with the stack `PostgresQueueDAO.remove:198 ← QueueDAO.postpone:188 ← AsyncSystemTaskExecutor.execute:246`, during a conductor1–postgres partition. No later line mentions the JOIN. Faults stopped at 145.3; sweeps at 170.9, 265.4 and 329.8 did not repair it; at 393.34 the workflow was `RUNNING` with `join#0=IN_PROGRESS` and `f1#1`, `f2#0`, `f3#1` `COMPLETED`.
+* Same pattern: `aw_fork` `107a0ea3-...` (hash `-9004198307375759586` vtime `452.356`, JOIN `c39a0b30` postpone failed at 167.41); smoke run `938500f242c5db1a2759c01071d0eb03-68-1`, `aw_fork` `c5b66565-...` (hash `1924285038802384475` vtime `1041.43`, JOINs `d2a9ae08`/`03b9a6d1` postpone failed at 552.65/726.04).
+
+</p>
+</details>
+
+---
+
+# Restart deletes the workflow and re-creates it in separate steps: readers get 404, and a failure in between loses the workflow
+
+an acknowledged workflow is never lost
+
+`WorkflowExecutorOps.restart` (`:207`) takes no workflow lock. It calls
+`executionDAOFacade.resetWorkflow(workflowId)` (`:259`), which removes the workflow
+(`PostgresExecutionDAO.removeWorkflow`: the workflow row is deleted and committed in its own
+transaction, then each task is removed in its own transaction), and only afterwards
+`createWorkflow` (`:273`) inserts it again. In between:
+
+* any `GET /api/workflow/{id}` returns 404 "No such workflow found by id", although the workflow
+  exists before and after;
+* if anything fails after the delete commits (a database error in a later `removeTask`, a timeout,
+  the server dying), the workflow is gone for good: the `try`/`catch` around `createWorkflow`
+  (`:272-276`) does not cover `resetWorkflow`, and nothing else re-creates it. A client that asked
+  to restart a finished workflow loses the workflow and its history.
+
+## Reproduction
+
+The transient 404: restart a completed workflow while another client reads it.
+29 of 30 restarts made concurrent reads return 404:
+
+```python
+#!/usr/bin/env python3
+# usage: restart_gap.py BASE_URL [ATTEMPTS]
+import json, sys, threading, time, urllib.error, urllib.request
+
+BASE = sys.argv[1].rstrip("/")
+ATTEMPTS = int(sys.argv[2]) if len(sys.argv) > 2 else 30
+
+def call(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(BASE + path, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+call("POST", "/api/metadata/taskdefs", [{"name": "rs_a", "retryCount": 0, "timeoutSeconds": 300,
+     "responseTimeoutSeconds": 60, "ownerEmail": "repro@example.com"}])
+call("PUT", "/api/metadata/workflow", [{"name": "rs_wf", "version": 1, "schemaVersion": 2,
+     "ownerEmail": "repro@example.com", "restartable": True,
+     "tasks": [{"name": "rs_a", "taskReferenceName": f"t{i}", "type": "SIMPLE"} for i in range(1, 4)]}])
+
+def completed_workflow():
+    wf_id = call("POST", "/api/workflow/rs_wf?version=1", {})[1]
+    done = 0
+    while done < 3:
+        status, text = call("GET", "/api/tasks/poll/rs_a?workerid=repro")
+        if status == 200 and text:
+            t = json.loads(text)
+            call("POST", "/api/tasks", {"workflowInstanceId": t["workflowInstanceId"], "taskId": t["taskId"],
+                                        "status": "COMPLETED"})
+            done += t["workflowInstanceId"] == wf_id
+        else:
+            time.sleep(0.02)
+    return wf_id
+
+hits = 0
+for i in range(ATTEMPTS):
+    wf_id = completed_workflow()
+    stop, seen = threading.Event(), []
+    def reader():
+        while not stop.is_set():
+            seen.append(call("GET", f"/api/workflow/{wf_id}?includeTasks=false")[0])
+    r = threading.Thread(target=reader); r.start()
+    time.sleep(0.05)
+    code = call("POST", f"/api/workflow/{wf_id}/restart")[0]
+    time.sleep(0.05); stop.set(); r.join()
+    if 404 in seen:
+        hits += 1
+        print(f"attempt {i}: restart of {wf_id} -> {code}; concurrent GETs returned 404 {seen.count(404)} of {len(seen)} times")
+print(f"{hits}/{ATTEMPTS} restarts made an existing workflow read as 404")
+```
+
+```text
+attempt 25: restart of ae326e7f-438e-41f1-b2ec-7a5bac5e7c9e -> 204; concurrent GETs returned 404 7 of 35 times
+...
+29/30 restarts made an existing workflow read as 404
+```
+
+The permanent loss: hold a row lock on one of the workflow's task rows (standing in for a slow or
+failing statement) so the restart stops between its two steps, then kill the server
+(`docker` containers `conductor1` with curl/jq and `postgres`; uses `rs_wf` from above):
+
+```bash
+api()  { docker exec conductor1 curl -s "$@"; }
+code() { docker exec conductor1 curl -s -o /dev/null -w '%{http_code}' "$@"; }
+wf=$(api -X POST -H 'Content-Type: application/json' -d '{}' 'localhost:8080/api/workflow/rs_wf?version=1')
+until [ "$(api "localhost:8080/api/workflow/$wf?includeTasks=false" | jq -r .status)" = COMPLETED ]; do
+  t=$(api 'localhost:8080/api/tasks/poll/rs_a?workerid=repro')
+  [ -n "$t" ] && api -X POST -H 'Content-Type: application/json' \
+    -d "$(echo "$t" | jq '{workflowInstanceId, taskId, status: "COMPLETED"}')" localhost:8080/api/tasks >/dev/null
+  sleep 0.2
+done
+last=$(api "localhost:8080/api/workflow/$wf?includeTasks=true" | jq -r '.tasks[-1].taskId')
+docker exec -d postgres psql -U conductor -d conductor -c \
+  "BEGIN; SELECT 1 FROM task WHERE task_id = '$last' FOR UPDATE; SELECT pg_sleep(30);"
+sleep 1
+docker exec -d conductor1 curl -s -X POST "localhost:8080/api/workflow/$wf/restart"
+sleep 3
+echo "during the restart: GET -> $(code localhost:8080/api/workflow/$wf)"
+docker kill conductor1 >/dev/null; docker start conductor1 >/dev/null
+until docker exec conductor1 curl -sf localhost:8080/health >/dev/null 2>&1; do sleep 2; done
+sleep 35
+echo "after the server restarted: GET -> $(code localhost:8080/api/workflow/$wf)"
+docker exec postgres psql -U conductor -d conductor -tAc "select count(*) from workflow where workflow_id='$wf'"
+```
+
+```text
+during the restart: GET -> 404
+after the server restarted: GET -> 404
+0
+```
+
+## Details
+
+* Antithesis run: [`b8a5f6efe2ce16181d566352ee24affb-69-0`](https://orbitinghail.antithesis.com/run?run_id=b8a5f6efe2ce16181d566352ee24affb-69-0)
+* Input hash: `-1360018650243880724`
+* vtime: `345.9692845148966`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* Representative: `aw_linear` `0b8aeec8-...` (started by the driver, acknowledged with 200, later terminated at vtime 293.90). At 345.965 conductor2 answered `GET /api/workflow/0b8aeec8-...` with 404 while a restart of it was in progress; in branches continuing past that moment the sweeper processes the workflow again at 361.47 and later, so the restart's re-create had completed.
+* Permanent loss in the same run: hash `181549933347922700` vtime `114.164`, a restart of `f0f7c8aa-...` on conductor2 threw a Hikari timeout in `removeTask` (`PostgresExecutionDAO.java:315`, from `removeWorkflow`) after the workflow row's DELETE had committed; nothing re-created it.
+* Also `aw_loop` `b6fee158-...`, hash `-1575415030372557224` vtime `437.995`.
+
+</p>
+</details>

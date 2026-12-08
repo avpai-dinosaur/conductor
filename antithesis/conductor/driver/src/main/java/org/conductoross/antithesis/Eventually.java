@@ -55,16 +55,38 @@ final class Eventually {
 
         discoverUnknownStarts();
         List<Wf> stuck = drain(DRAIN);
-        List<String> stuckDetails = new ArrayList<>();
-        for (Wf wf : stuck.subList(0, Math.min(10, stuck.size()))) {
+        // Known causes (antithesis/ISSUES.md, upstream #1839) report under their own variants, so
+        // the main property catches the rest.
+        List<String> noTasks = new ArrayList<>();
+        List<String> joinStuck = new ArrayList<>();
+        List<String> other = new ArrayList<>();
+        for (Wf wf : stuck) {
+            JsonNode last;
+            String line;
             synchronized (wf) {
-                stuckDetails.add(wf.id + " " + wf.type + " " + wf.lastStatus + " " + summary(wf.lastRead));
+                last = wf.lastRead;
+                line = wf.id + " " + wf.type + " " + wf.lastStatus + " " + summary(wf.lastRead);
+            }
+            if (last != null && last.path("tasks").isEmpty()) {
+                noTasks.add(line);
+            } else if (last != null && hasJoinReady(last)) {
+                joinStuck.add(line);
+            } else {
+                other.add(line);
             }
         }
         Assert.always(
-                stuck.isEmpty(),
+                noTasks.isEmpty(),
+                "every workflow finishes once faults stop, with no tasks scheduled",
+                details("stuck", noTasks.size(), "sample", noTasks.subList(0, Math.min(10, noTasks.size()))));
+        Assert.always(
+                joinStuck.isEmpty(),
+                "every workflow finishes once faults stop, with a JOIN whose branches all completed",
+                details("stuck", joinStuck.size(), "sample", joinStuck.subList(0, Math.min(10, joinStuck.size()))));
+        Assert.always(
+                other.isEmpty(),
                 "every workflow finishes once faults stop",
-                details("stuck", stuck.size(), "sample", stuckDetails));
+                details("stuck", other.size(), "sample", other.subList(0, Math.min(10, other.size()))));
 
         checkFinished();
         checkSubWorkflows();
@@ -186,6 +208,31 @@ final class Eventually {
         return m.snapshot().stream().filter(Wf::isLive).toList();
     }
 
+    /** A JOIN still in progress although the latest attempt of every task it joins on completed. */
+    static boolean hasJoinReady(JsonNode workflow) {
+        java.util.Map<String, JsonNode> latest = new java.util.HashMap<>();
+        for (JsonNode t : workflow.path("tasks")) {
+            JsonNode prev = latest.get(t.path("referenceTaskName").asText());
+            if (prev == null || t.path("seq").asInt() > prev.path("seq").asInt()) {
+                latest.put(t.path("referenceTaskName").asText(), t);
+            }
+        }
+        for (JsonNode t : workflow.path("tasks")) {
+            if (!t.path("taskType").asText().equals("JOIN") || isTerminalTask(t.path("status").asText())) {
+                continue;
+            }
+            boolean ready = true;
+            for (JsonNode on : t.path("workflowTask").path("joinOn")) {
+                JsonNode branch = latest.get(on.asText());
+                ready &= branch != null && branch.path("status").asText().equals("COMPLETED");
+            }
+            if (ready) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static boolean hasOpenWait(JsonNode workflow) {
         for (JsonNode t : workflow.path("tasks")) {
             if (t.path("taskType").asText().equals("WAIT") && !isTerminalTask(t.path("status").asText())) {
@@ -212,6 +259,11 @@ final class Eventually {
             var d = details("workflowId", wf.id, "type", wf.type, "status", read.path("status").asText(), "open", open);
             if (w.terminateTouched(wf, read)) {
                 Assert.always(open.isEmpty(), "every task of a finished workflow is finished once faults stop, after a terminate", d);
+            } else if (Workload.endedByDecider(read.path("status").asText())) {
+                Assert.always(
+                        open.isEmpty(),
+                        "every task of a finished workflow is finished once faults stop, after it failed or timed out",
+                        d);
             } else {
                 Assert.always(open.isEmpty(), "every task of a finished workflow is finished once faults stop", d);
             }

@@ -597,10 +597,17 @@ public final class Workload {
             }
         }
         if (r.ok() || r.status() == 404) {
-            Assert.always(
-                    r.ok(),
-                    "an acknowledged workflow is never lost",
-                    details("workflowId", wf.id, "type", wf.type, "resp", r.ok() ? "200" : r.brief()));
+            ObjectNode d = details("workflowId", wf.id, "type", wf.type, "resp", r.ok() ? "200" : r.brief());
+            boolean reopened;
+            synchronized (wf) {
+                reopened = wf.reopenSentAt != 0;
+            }
+            // A restart deletes and re-creates the workflow (antithesis/ISSUES.md).
+            if (reopened) {
+                Assert.always(r.ok(), "an acknowledged workflow is never lost, after a retry or restart", d);
+            } else {
+                Assert.always(r.ok(), "an acknowledged workflow is never lost", d);
+            }
         }
         JsonNode w = r.ok() ? r.json() : null;
         if (w == null || !w.has("status")) {
@@ -673,7 +680,7 @@ public final class Workload {
             if (prev == null || t.path("seq").asInt() > prev.path("seq").asInt()) {
                 latest.put(ref, t);
             }
-            checkTask(wf, t, t0, t1, reopened, terminated);
+            checkTask(wf, t, t0, t1, reopened, terminated, status);
         }
         Variant variant = variant(wf, w);
         ObjectNode dd = details("workflowId", wf.id, "type", type, "duplicates", dups);
@@ -705,13 +712,25 @@ public final class Workload {
             ObjectNode d = details("workflowId", wf.id, "type", type, "status", status, "open", open);
             if (terminated) {
                 Assert.always(open.isEmpty(), "every task of a finished workflow is finished, after a terminate", d);
+            } else if (endedByDecider(status)) {
+                Assert.always(
+                        open.isEmpty(), "every task of a finished workflow is finished, after it failed or timed out", d);
             } else {
                 Assert.always(open.isEmpty(), "every task of a finished workflow is finished", d);
             }
         }
     }
 
-    void checkTask(Wf wf, JsonNode t, long t0, long t1, boolean reopened, boolean terminated) {
+    /**
+     * A workflow the decider ended FAILED or TIMED_OUT can keep a task the same decide timed out
+     * in memory (antithesis/ISSUES.md), so those report under a separate variant.
+     */
+    static boolean endedByDecider(String workflowStatus) {
+        return "FAILED".equals(workflowStatus) || "TIMED_OUT".equals(workflowStatus);
+    }
+
+    void checkTask(
+            Wf wf, JsonNode t, long t0, long t1, boolean reopened, boolean terminated, String workflowStatus) {
         String taskId = t.path("taskId").asText();
         String ref = t.path("referenceTaskName").asText();
         String status = t.path("status").asText();
@@ -724,6 +743,11 @@ public final class Workload {
                 if (terminated) {
                     Assert.always(
                             isTerminalTask(status), "an acknowledged task completion is never undone, after a terminate", d);
+                } else if (endedByDecider(workflowStatus)) {
+                    Assert.always(
+                            isTerminalTask(status),
+                            "an acknowledged task completion is never undone, after the workflow failed or timed out",
+                            d);
                 } else {
                     Assert.always(isTerminalTask(status), "an acknowledged task completion is never undone", d);
                 }
