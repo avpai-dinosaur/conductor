@@ -160,6 +160,9 @@ final class Eventually {
             live = new ArrayList<>();
             for (Wf wf : liveWorkflows()) {
                 JsonNode read = w.readAndCheck(wf, srv);
+                if (wf.forgotten) {
+                    continue; // a discovered workflow that no longer exists
+                }
                 String status = read == null ? null : read.path("status").asText();
                 if (read == null || !isTerminal(status)) {
                     live.add(wf);

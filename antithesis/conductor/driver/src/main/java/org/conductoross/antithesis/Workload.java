@@ -521,11 +521,23 @@ public final class Workload {
         Http.Resp r = Http.get(srv + "/api/workflow/" + wf.id + "?includeTasks=true");
         long t1 = Model.now();
         if (r.status() == 404) {
+            if (wf.discovered) {
+                // Found through a polled task, not an acknowledged start: a start that failed
+                // after creating the workflow removes it again, and its first task may already
+                // have been handed out.
+                Assert.sometimes(
+                        true,
+                        "a worker was handed a task of a workflow that no longer exists",
+                        details("workflowId", wf.id, "type", wf.type));
+                m.forget(wf);
+                return null;
+            }
+        }
+        if (r.ok() || r.status() == 404) {
             Assert.always(
-                    false,
+                    r.ok(),
                     "an acknowledged workflow is never lost",
-                    details("workflowId", wf.id, "type", wf.type, "discovered", wf.discovered, "resp", r.brief()));
-            return null;
+                    details("workflowId", wf.id, "type", wf.type, "resp", r.ok() ? "200" : r.brief()));
         }
         JsonNode w = r.ok() ? r.json() : null;
         if (w == null || !w.has("status")) {
