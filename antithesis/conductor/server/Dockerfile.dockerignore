@@ -1,0 +1,21 @@
+# Build context is the repository root; keep it to what the Gradle build needs.
+.git
+.github
+.idea
+.vscode
+**/.gradle
+**/build
+**/out
+**/target
+**/node_modules
+**/dist
+**/logs
+**/*.log
+ui-next
+docs
+llm-recordings
+specs
+antithesis
+!antithesis/conductor/server/conductor.properties
+!antithesis/conductor/server/log4j2.xml
+!antithesis/conductor/server/entrypoint.sh

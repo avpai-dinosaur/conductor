@@ -1,0 +1,40 @@
+# Conductor under Antithesis: two servers sharing one Postgres, and the workload driver.
+# No service has a restart policy: Antithesis restarts the containers it stops or kills.
+services:
+  postgres:
+    container_name: postgres
+    hostname: postgres
+    image: postgres:16
+    environment:
+      POSTGRES_USER: conductor
+      POSTGRES_PASSWORD: conductor
+      POSTGRES_DB: conductor
+
+  conductor1:
+    container_name: conductor1
+    hostname: conductor1
+    platform: linux/amd64
+    build:
+      context: ../../..
+      dockerfile: antithesis/conductor/server/Dockerfile
+    image: conductor-antithesis-server:latest
+    depends_on: [postgres]
+
+  conductor2:
+    container_name: conductor2
+    hostname: conductor2
+    platform: linux/amd64
+    image: conductor-antithesis-server:latest
+    depends_on: [postgres]
+
+  driver:
+    container_name: driver
+    hostname: driver
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: driver/Dockerfile
+    image: conductor-antithesis-driver:latest
+    environment:
+      CONDUCTOR_URLS: http://conductor1:8080,http://conductor2:8080
+    depends_on: [conductor1, conductor2]

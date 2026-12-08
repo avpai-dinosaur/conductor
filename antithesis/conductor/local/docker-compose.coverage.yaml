@@ -1,0 +1,25 @@
+# Local-loop overrides (not part of the Antithesis config): JaCoCo coverage on both servers, SDK
+# assertion output from every process, and the eventually controlled by environment variables.
+# Used by scripts/local-run.sh together with ../config/docker-compose.yaml.
+services:
+  conductor1:
+    environment:
+      JAVA_OPTS: -Xms256m -Xmx768m -javaagent:/jacoco/jacocoagent.jar=destfile=/coverage/conductor1/jacoco.exec,append=true
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/conductor1/sdk.jsonl
+    volumes:
+      - ../local/jacoco:/jacoco:ro
+      - coverage:/coverage
+  conductor2:
+    environment:
+      JAVA_OPTS: -Xms256m -Xmx768m -javaagent:/jacoco/jacocoagent.jar=destfile=/coverage/conductor2/jacoco.exec,append=true
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/conductor2/sdk.jsonl
+    volumes:
+      - ../local/jacoco:/jacoco:ro
+      - coverage:/coverage
+  driver:
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /tmp/sdk.jsonl
+      EVENTUALLY_DISABLED: ${EVENTUALLY_DISABLED:-1}
+      EVENTUALLY_AFTER_SECONDS: ${EVENTUALLY_AFTER_SECONDS:-}
+volumes:
+  coverage:
