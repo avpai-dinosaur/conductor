@@ -8,9 +8,9 @@ the execution store, the task and decider queues, the index and the workflow exe
 three containers while the driver runs workflows through them. The server config is
 `conductor/server/conductor.properties`. Postgres runs with TCP keepalives (10 s idle, 3 probes 5 s
 apart) and `idle_in_transaction_session_timeout=60s`, so that a server killed mid-transaction
-doesn't hold row locks for the OS default of ~2 h (see `ISSUES.md`). The server entrypoint restarts
-the JVM only when it fails to start (for example, Postgres was down); an exit after the server
-answered its first health check is final and reported.
+doesn't hold row locks for the OS default of ~2 h (see `ISSUES.md`). The server entrypoint (bash) restarts
+the JVM only after a status-1 exit, which is how it fails to start (for example, Postgres was
+down); any other exit, such as a crash, is final and reported.
 
 **The driver** (`conductor/driver/`, Java, [hegel](https://hegel.dev)) is both the Conductor client
 and its workers, over the REST API, against a server drawn per request. It registers two worker

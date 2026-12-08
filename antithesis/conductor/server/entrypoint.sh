@@ -1,22 +1,28 @@
-#!/bin/sh
+#!/bin/bash
 # Conductor server entrypoint for Antithesis.
 #
-# The server exits at startup when it can't reach Postgres (Flyway runs first), and Antithesis
-# restarts a killed container while Postgres may itself be down. So, as a supervisor would, this
-# restarts the JVM when it fails to *start*. Once the server has answered a health check, an exit
-# is final: the container exits with the JVM's status, so a crash at run time is still reported.
-# The container has no restart policy; kills and stops take the whole container down, this loop
-# included. TERM and INT are passed on to the JVM.
+# The server exits with status 1 when it fails to start, for example when Postgres is unreachable
+# (Flyway runs first), and Antithesis restarts a killed container while Postgres may itself be down.
+# So, as a supervisor would, this starts the JVM again after a status-1 exit. Any other exit (a crash
+# such as SIGSEGV or SIGABRT, or a kill) is final: the container exits with that status, so it is
+# reported. The container has no restart policy: kills and stops take the whole container down,
+# this script included. TERM and INT are passed on to the JVM.
 set -u
 : "${JAVA_OPTS:=-Xms256m -Xmx768m}"
-child=0
-trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 143' TERM INT
+child=""
+on_signal() {
+    if [ -n "$child" ]; then
+        kill -TERM "$child" 2>/dev/null
+        wait "$child"
+    fi
+    exit 143
+}
+trap on_signal TERM INT
 while true; do
     until pg_isready -q -h "${POSTGRES_HOST:-postgres}" -p 5432; do
         echo "entrypoint: waiting for postgres"
         sleep 1
     done
-    rm -f /tmp/conductor-started
     java ${JAVA_OPTS} \
         -Dpolyglot.engine.WarnInterpreterOnly=false \
         -Dsun.net.inetaddr.ttl=1 -Dsun.net.inetaddr.negative.ttl=1 \
@@ -25,19 +31,13 @@ while true; do
         -cp "/opt/conductor/app/*:/opt/conductor/lib/*" \
         com.netflix.conductor.Conductor &
     child=$!
-    (
-        until curl -sf -o /dev/null http://127.0.0.1:8080/health; do
-            kill -0 "$child" 2>/dev/null || exit 0
-            sleep 1
-        done
-        touch /tmp/conductor-started
-    ) &
     wait "$child"
     code=$?
-    if [ -f /tmp/conductor-started ]; then
-        echo "entrypoint: conductor exited with status $code after it started"
+    child=""
+    if [ "$code" -ne 1 ]; then
+        echo "entrypoint: conductor exited with status $code"
         exit "$code"
     fi
-    echo "entrypoint: conductor exited with status $code during startup; starting it again"
+    echo "entrypoint: conductor failed to start (status 1); starting it again"
     sleep 1
 done
