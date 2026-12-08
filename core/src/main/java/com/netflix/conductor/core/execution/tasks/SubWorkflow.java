@@ -33,6 +33,8 @@ import com.netflix.conductor.core.utils.IDGenerator;
 import com.netflix.conductor.model.TaskModel;
 import com.netflix.conductor.model.WorkflowModel;
 
+import com.antithesis.sdk.Assert;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.ObjectMapper;
 
 import static com.netflix.conductor.common.metadata.tasks.TaskType.TASK_TYPE_SUB_WORKFLOW;
@@ -214,6 +216,9 @@ public class SubWorkflow extends WorkflowSystemTask {
                     && (!subWorkflow.getStatus().isSuccessful()
                             || (subWorkflow.getCreateTime() != null
                                     && subWorkflow.getCreateTime() < task.getScheduledTime()))) {
+                Assert.reachable(
+                        "a sub-workflow launch found its deterministic child already finished",
+                        JsonNodeFactory.instance.objectNode().put("taskId", task.getTaskId()));
                 // The deterministic ID collides with a previously-terminated child, or with one
                 // created before this task was last scheduled: a rerun schedules the task again
                 // with the same id and retry count, and must run a new child, not reuse the old
@@ -257,6 +262,9 @@ public class SubWorkflow extends WorkflowSystemTask {
             // and the child-id lock inside startWorkflowIdempotent serializes
             // any concurrent re-entry onto the same workflow.
             if (task.getStatus() == TaskModel.Status.SCHEDULED) {
+                Assert.reachable(
+                        "a sub-workflow task whose child was never attached is relaunched",
+                        JsonNodeFactory.instance.objectNode().put("taskId", task.getTaskId()));
                 LOGGER.info(
                         "Retrying sub-workflow launch for task {} in parent workflow {} because it is scheduled without an attached child workflow id",
                         task.getTaskId(),

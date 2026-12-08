@@ -28,6 +28,9 @@ dependencies {
 
     implementation "org.apache.commons:commons-lang3"
 
+    // Antithesis SDK assertions (see antithesis/README.md)
+    implementation "com.antithesis:sdk:${revAntithesisSdk}"
+
     implementation "tools.jackson.core:jackson-core"
 
     implementation "com.spotify:completable-futures:${revSpotifyCompletableFutures}"

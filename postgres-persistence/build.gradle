@@ -12,6 +12,9 @@ dependencies {
     implementation "tools.jackson.core:jackson-core"
 
     implementation "org.apache.commons:commons-lang3"
+
+    // Antithesis SDK assertions (see antithesis/README.md)
+    implementation "com.antithesis:sdk:${revAntithesisSdk}"
     implementation "org.postgresql:postgresql:${revPostgres}"
     implementation "org.springframework.boot:spring-boot-starter-jdbc"
     implementation "org.springframework.boot:spring-boot-flyway"

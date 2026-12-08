@@ -20,6 +20,9 @@
 ext {
     revAwsSdk = '2.31.68'
     revBval = '2.0.5'
+    // Antithesis SDK: assertions in core and postgres-persistence. A no-op outside Antithesis
+    // unless ANTITHESIS_SDK_LOCAL_OUTPUT is set. See antithesis/README.md.
+    revAntithesisSdk = '1.8.0'
     revCassandra = '3.10.2'
     revCommonsIo = '2.18.0'
     revElasticSearch6 = '6.8.23'

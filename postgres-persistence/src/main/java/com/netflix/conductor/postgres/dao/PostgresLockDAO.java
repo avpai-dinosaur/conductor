@@ -22,6 +22,8 @@ import org.springframework.core.retry.RetryTemplate;
 
 import com.netflix.conductor.core.sync.Lock;
 
+import com.antithesis.sdk.Assert;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.ObjectMapper;
 
 public class PostgresLockDAO extends PostgresBaseDAO implements Lock {
@@ -86,6 +88,9 @@ public class PostgresLockDAO extends PostgresBaseDAO implements Lock {
                 return false;
             }
         }
+        Assert.reachable(
+                "a workflow lock could not be taken before its wait ran out",
+                JsonNodeFactory.instance.objectNode().put("lockId", lockId));
         return false;
     }
 

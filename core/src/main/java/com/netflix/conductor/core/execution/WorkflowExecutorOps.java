@@ -64,6 +64,8 @@ import com.netflix.conductor.model.TaskModel;
 import com.netflix.conductor.model.WorkflowModel;
 import com.netflix.conductor.service.ExecutionLockService;
 
+import com.antithesis.sdk.Assert;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.google.common.base.Preconditions;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
@@ -839,7 +841,14 @@ public class WorkflowExecutorOps implements WorkflowExecutor {
             String failureWorkflow,
             Integer failureWorkflowVersion) {
         try {
-            executionLockService.acquireLock(workflow.getWorkflowId(), 60000);
+            boolean locked = executionLockService.acquireLock(workflow.getWorkflowId(), 60000);
+            if (!locked) {
+                Assert.reachable(
+                        "terminate proceeds without holding the workflow lock",
+                        JsonNodeFactory.instance
+                                .objectNode()
+                                .put("workflowId", workflow.getWorkflowId()));
+            }
 
             if (!workflow.getStatus().isTerminal()) {
                 workflow.setStatus(WorkflowModel.Status.TERMINATED);
@@ -1020,6 +1029,11 @@ public class WorkflowExecutorOps implements WorkflowExecutor {
 
         if (task.getStatus().isTerminal()) {
             // Task was already updated....
+            Assert.reachable(
+                    "a task update arrived after the task had finished",
+                    JsonNodeFactory.instance.objectNode()
+                            .put("taskId", task.getTaskId())
+                            .put("status", task.getStatus().name()));
             queueDAO.remove(taskQueueName, taskResult.getTaskId());
             LOGGER.info(
                     "Task: {} has already finished execution with status: {} within workflow: {}. Removed task from queue: {}",
@@ -1034,6 +1048,11 @@ public class WorkflowExecutorOps implements WorkflowExecutor {
 
         if (workflowInstance.getStatus().isTerminal()) {
             // Workflow is in terminal state
+            Assert.reachable(
+                    "a task update arrived after its workflow had ended",
+                    JsonNodeFactory.instance.objectNode()
+                            .put("taskId", task.getTaskId())
+                            .put("workflowStatus", workflowInstance.getStatus().name()));
             queueDAO.remove(taskQueueName, taskResult.getTaskId());
             LOGGER.info(
                     "Workflow: {} has already finished execution. Task update for: {} ignored and removed from Queue: {}.",
@@ -1160,6 +1179,9 @@ public class WorkflowExecutorOps implements WorkflowExecutor {
         if (!written) {
             // finished by another update between the read and the write: as above, the update is
             // ignored; that update decides the workflow
+            Assert.reachable(
+                    "a task update lost the race to another update of the same task",
+                    JsonNodeFactory.instance.objectNode().put("taskId", task.getTaskId()));
             TaskModel stored = executionDAOFacade.getTaskModel(task.getTaskId());
             LOGGER.info(
                     "Task: {} was finished by another update while this one was applied; update ignored",
@@ -1750,6 +1772,9 @@ public class WorkflowExecutorOps implements WorkflowExecutor {
         watch.start();
         boolean lockAcquired = executionLockService.acquireLock(workflowId);
         if (!lockAcquired) {
+            Assert.reachable(
+                    "decide could not take the workflow lock and requeued the workflow",
+                    JsonNodeFactory.instance.objectNode().put("workflowId", workflowId));
             // Lock contention is transient (millisecond-scale). Re-queue the workflow for a prompt
             // retry so that a missed decide — whether triggered by a completion event
             // (updateTask / AsyncSystemTaskExecutor) or the sweeper — does not silently fall back
@@ -3295,6 +3320,9 @@ public class WorkflowExecutorOps implements WorkflowExecutor {
             Monitors.recordWorkflowStartError(
                     workflowDefinition.getName(), WorkflowContext.get().getClientApp());
             LOGGER.error("Unable to start workflow: {}", workflowDefinition.getName(), e);
+            Assert.reachable(
+                    "a workflow start failed after the workflow was created",
+                    JsonNodeFactory.instance.objectNode().put("workflowId", workflowId));
 
             // It's possible the remove workflow call hits an exception as well, in that
             // case we

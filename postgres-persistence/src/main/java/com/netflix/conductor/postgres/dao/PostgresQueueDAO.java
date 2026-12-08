@@ -30,6 +30,8 @@ import com.netflix.conductor.postgres.util.ExecutorsUtil;
 import com.netflix.conductor.postgres.util.PostgresQueueListener;
 import com.netflix.conductor.postgres.util.Query;
 
+import com.antithesis.sdk.Assert;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -415,6 +417,13 @@ public class PostgresQueueDAO extends PostgresBaseDAO implements QueueDAO {
                             e.printStackTrace();
                         }
                         totalUnacked += unacked;
+                        if (unacked > 0) {
+                            Assert.reachable(
+                                    "the unack sweep released a message nobody acknowledged",
+                                    JsonNodeFactory.instance.objectNode()
+                                            .put("queue", queueName)
+                                            .put("count", unacked));
+                        }
                         logger.debug("Unacked {} messages from all queues", unacked);
                     }
 

@@ -43,6 +43,8 @@ import com.netflix.conductor.model.TaskModel;
 import com.netflix.conductor.model.WorkflowModel;
 import com.netflix.conductor.service.ExecutionLockService;
 
+import com.antithesis.sdk.Assert;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import lombok.extern.slf4j.Slf4j;
 import tools.jackson.databind.ObjectMapper;
 
@@ -229,6 +231,11 @@ public class WorkflowSweeper extends LifecycleAwareComponent {
                                                     workflowId,
                                                     task.getWaitTimeout(),
                                                     (now - task.getWaitTimeout()));
+                                            Assert.reachable(
+                                                    "the sweeper requeued a task missing from its queue",
+                                                    JsonNodeFactory.instance.objectNode()
+                                                            .put("taskId", task.getTaskId())
+                                                            .put("status", task.getStatus().name()));
                                             Monitors.recordQueueMessageRepushFromRepairService(
                                                     task.getTaskDefName());
                                             // Another repair path can restore the message between

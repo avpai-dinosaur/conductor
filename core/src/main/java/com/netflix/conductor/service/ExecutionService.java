@@ -48,6 +48,9 @@ import com.netflix.conductor.metrics.Monitors;
 import com.netflix.conductor.model.TaskModel;
 import com.netflix.conductor.model.WorkflowModel;
 
+import com.antithesis.sdk.Assert;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+
 @Trace
 @Service
 public class ExecutionService {
@@ -217,6 +220,9 @@ public class ExecutionService {
                 if (!executionDAOFacade.updateTaskIfNotTerminal(taskModel)) {
                     // finished since it was read, e.g. cancelled when its workflow ended: a write
                     // now would overwrite that, so the task is not handed out
+                    Assert.reachable(
+                            "a polled task finished before it was handed out",
+                            JsonNodeFactory.instance.objectNode().put("taskId", taskId));
                     queueDAO.remove(queueName, taskId);
                     continue;
                 }
@@ -248,6 +254,12 @@ public class ExecutionService {
                 tasks.add(task);
             } catch (Exception e) {
                 // db operation failed for dequeued message, re-enqueue with a delay
+                Assert.reachable(
+                        "handing out a polled task failed and the task was postponed",
+                        JsonNodeFactory.instance
+                                .objectNode()
+                                .put("taskId", taskId)
+                                .put("error", String.valueOf(e)));
                 LOGGER.warn(
                         "DB operation failed for task: {}, postponing task in queue", taskId, e);
                 Monitors.recordTaskPollError(taskType, domain, e.getClass().getSimpleName());
