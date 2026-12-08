@@ -6,7 +6,11 @@
 the execution store, the task and decider queues, the index and the workflow execution lock
 (`conductor.workflow-execution-lock.type=postgres`). Antithesis kills, pauses and partitions all
 three containers while the driver runs workflows through them. The server config is
-`conductor/server/conductor.properties`.
+`conductor/server/conductor.properties`. Postgres runs with TCP keepalives (10 s idle, 3 probes 5 s
+apart) and `idle_in_transaction_session_timeout=60s`, so that a server killed mid-transaction
+doesn't hold row locks for the OS default of ~2 h (see `ISSUES.md`). The server entrypoint restarts
+the JVM only when it fails to start (for example, Postgres was down); an exit after the server
+answered its first health check is final and reported.
 
 **The driver** (`conductor/driver/`, Java, [hegel](https://hegel.dev)) is both the Conductor client
 and its workers, over the REST API, against a server drawn per request. It registers two worker
@@ -37,6 +41,12 @@ outputs a unique value, so each output can be traced to the update that sent it.
 | a completed workflow's output matches its completed tasks | per workflow definition |
 | every task of a completed workflow is finished | |
 | a polled task is handed out in progress | |
+
+**Property variants.** Known issues (`ISSUES.md`) break several of these for workflows the driver
+retried or restarted, or that it (or a parent's or child's) terminate touched. Those workflows
+report under the same property name with ", after a retry or restart" or ", after a terminate"
+appended, so the main properties stay free to catch other causes. The driver sends at most one
+retry or restart at a time per workflow (concurrent retries are a known issue).
 
 The **eventually** (a rare rule) stops faults, waits for both servers, then works every remaining
 task, signals waits and resumes paused workflows, and asserts: *the servers serve requests again

@@ -132,6 +132,62 @@ public final class Workload {
         return all.get(tc.draw(integers().min(0).max(all.size() - 1)));
     }
 
+    /**
+     * Whether the driver ever sent a terminate for this workflow or for its parent. A known issue
+     * (antithesis/ISSUES.md: terminate acts on a snapshot read before the workflow lock) breaks
+     * several properties for such workflows, so they report under separate "after a terminate"
+     * properties, leaving the main ones to catch other causes.
+     */
+    boolean terminateTouched(Wf wf, JsonNode w) {
+        synchronized (wf) {
+            if (wf.terminateSentAt != 0) {
+                return true;
+            }
+        }
+        String parentId = w == null ? null : w.path("parentWorkflowId").asText(null);
+        Wf parent = parentId == null ? null : m.workflows.get(parentId);
+        if (parent != null) {
+            synchronized (parent) {
+                if (parent.terminateSentAt != 0) {
+                    return true;
+                }
+            }
+        }
+        if (w != null) {
+            for (JsonNode t : w.path("tasks")) {
+                Wf child = t.hasNonNull("subWorkflowId") ? m.workflows.get(t.path("subWorkflowId").asText()) : null;
+                if (child != null) {
+                    synchronized (child) {
+                        if (child.terminateSentAt != 0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Which variant of a property a workflow reports under: known issues (antithesis/ISSUES.md)
+     * break several properties for workflows the driver retried, restarted or terminated, so those
+     * report separately and the main properties catch other causes.
+     */
+    enum Variant {
+        MAIN,
+        REOPENED,
+        TERMINATED
+    }
+
+    Variant variant(Wf wf, JsonNode w) {
+        synchronized (wf) {
+            if (wf.reopenSentAt != 0) {
+                return Variant.REOPENED;
+            }
+        }
+        return terminateTouched(wf, w) ? Variant.TERMINATED : Variant.MAIN;
+    }
+
     /** Runs a rule body, turning an unexpected exception into a failed assertion. */
     void guarded(String rule, Runnable body) {
         if (quiescing) {
@@ -465,6 +521,11 @@ public final class Workload {
             Wf wf = done.get(tc.draw(integers().min(0).max(done.size() - 1)));
             String srv = server(tc);
             synchronized (wf) {
+                // Concurrent retries of one workflow are a known issue (antithesis/ISSUES.md).
+                if (wf.reopening) {
+                    return;
+                }
+                wf.reopening = true;
                 wf.reopenSentAt = Model.now();
                 wf.terminalStatus = null;
                 wf.terminalSeenAt = 0;
@@ -473,10 +534,12 @@ public final class Workload {
             Http.Resp r = retry
                     ? Http.post(srv + "/api/workflow/" + wf.id + "/retry", null)
                     : Http.post(srv + "/api/workflow/" + wf.id + "/restart", null);
-            if (r.ok()) {
-                synchronized (wf) {
+            synchronized (wf) {
+                if (r.ok()) {
                     wf.lastStatus = "RUNNING";
                 }
+                // An unknown outcome may still take effect: keep the workflow from another reopen.
+                wf.reopening = r.unknown();
             }
             Assert.sometimes(r.ok(), "a finished workflow is reopened", details("retry", retry));
         });
@@ -550,12 +613,18 @@ public final class Workload {
     void checkWorkflow(Wf wf, JsonNode w, long t0, long t1) {
         String status = w.path("status").asText();
         String type = w.path("workflowName").asText(wf.type);
+        boolean terminated = terminateTouched(wf, w);
         synchronized (wf) {
             if (!wf.reopenable && wf.terminalStatus != null && t0 > wf.terminalSeenAt) {
-                Assert.always(
-                        status.equals(wf.terminalStatus),
-                        "a finished workflow's status never changes",
-                        details("workflowId", wf.id, "type", type, "first", wf.terminalStatus, "now", status));
+                ObjectNode d = details("workflowId", wf.id, "type", type, "first", wf.terminalStatus, "now", status);
+                if (terminated) {
+                    Assert.always(
+                            status.equals(wf.terminalStatus),
+                            "a finished workflow's status never changes, after a terminate",
+                            d);
+                } else {
+                    Assert.always(status.equals(wf.terminalStatus), "a finished workflow's status never changes", d);
+                }
             }
             if (wf.terminateAckAt != 0 && t0 > wf.terminateAckAt && wf.reopenSentAt == 0) {
                 Assert.always(
@@ -604,21 +673,26 @@ public final class Workload {
             if (prev == null || t.path("seq").asInt() > prev.path("seq").asInt()) {
                 latest.put(ref, t);
             }
-            checkTask(wf, t, t0, t1, reopened);
+            checkTask(wf, t, t0, t1, reopened, terminated);
         }
-        Assert.always(
-                dups.isEmpty(),
-                "a workflow never schedules the same task twice",
-                details("workflowId", wf.id, "type", type, "duplicates", dups));
+        Variant variant = variant(wf, w);
+        ObjectNode dd = details("workflowId", wf.id, "type", type, "duplicates", dups);
+        switch (variant) {
+            case REOPENED -> Assert.always(
+                    dups.isEmpty(), "a workflow never schedules the same task twice, after a retry or restart", dd);
+            case TERMINATED -> Assert.always(
+                    dups.isEmpty(), "a workflow never schedules the same task twice, after a terminate", dd);
+            default -> Assert.always(dups.isEmpty(), "a workflow never schedules the same task twice", dd);
+        }
         Assert.sometimes(
                 latest.values().stream().anyMatch(t -> t.path("retryCount").asInt() > 0),
                 "a workflow retries a task",
                 details("type", type));
 
-        checkOrder(wf, type, latest);
+        checkOrder(wf, type, latest, variant);
         checkJoin(wf, type, tasks, latest);
         if (status.equals("COMPLETED")) {
-            checkOutput(wf, type, w, latest);
+            checkOutput(wf, type, w, latest, variant);
         }
         if (isTerminal(status)) {
             // Every path that ends a workflow finishes its tasks before it saves the workflow.
@@ -628,14 +702,16 @@ public final class Workload {
                     open.add(t.path("referenceTaskName").asText() + ":" + t.path("status").asText());
                 }
             }
-            Assert.always(
-                    open.isEmpty(),
-                    "every task of a finished workflow is finished",
-                    details("workflowId", wf.id, "type", type, "status", status, "open", open));
+            ObjectNode d = details("workflowId", wf.id, "type", type, "status", status, "open", open);
+            if (terminated) {
+                Assert.always(open.isEmpty(), "every task of a finished workflow is finished, after a terminate", d);
+            } else {
+                Assert.always(open.isEmpty(), "every task of a finished workflow is finished", d);
+            }
         }
     }
 
-    void checkTask(Wf wf, JsonNode t, long t0, long t1, boolean reopened) {
+    void checkTask(Wf wf, JsonNode t, long t0, long t1, boolean reopened, boolean terminated) {
         String taskId = t.path("taskId").asText();
         String ref = t.path("referenceTaskName").asText();
         String status = t.path("status").asText();
@@ -644,17 +720,23 @@ public final class Workload {
         JsonNode value = valueOf(t);
         synchronized (rec) {
             if (!reopened && rec.completeAckAt != 0 && t0 > rec.completeAckAt) {
-                Assert.always(
-                        isTerminalTask(status),
-                        "an acknowledged task completion is never undone",
-                        details("workflowId", wf.id, "taskId", taskId, "ref", ref, "status", status));
+                ObjectNode d = details("workflowId", wf.id, "taskId", taskId, "ref", ref, "status", status);
+                if (terminated) {
+                    Assert.always(
+                            isTerminalTask(status), "an acknowledged task completion is never undone, after a terminate", d);
+                } else {
+                    Assert.always(isTerminalTask(status), "an acknowledged task completion is never undone", d);
+                }
             }
             if (!reopened && rec.seenCompletedAt != 0 && t0 > rec.seenCompletedAt) {
-                Assert.always(
-                        status.equals("COMPLETED") && Objects.equals(value, rec.seenCompletedValue),
-                        "a completed task stays completed",
-                        details("workflowId", wf.id, "taskId", taskId, "ref", ref, "status", status,
-                                "first", rec.seenCompletedValue, "now", value));
+                boolean kept = status.equals("COMPLETED") && Objects.equals(value, rec.seenCompletedValue);
+                ObjectNode d = details("workflowId", wf.id, "taskId", taskId, "ref", ref, "status", status,
+                        "first", rec.seenCompletedValue, "now", value);
+                if (terminated) {
+                    Assert.always(kept, "a completed task stays completed, after a terminate", d);
+                } else {
+                    Assert.always(kept, "a completed task stays completed", d);
+                }
             }
             if (status.equals("COMPLETED") && rec.seenCompletedAt == 0) {
                 rec.seenCompletedAt = t1;
@@ -694,7 +776,7 @@ public final class Workload {
     }
 
     /** A task is scheduled only once the task before it in the definition has completed. */
-    void checkOrder(Wf wf, String type, Map<String, JsonNode> latest) {
+    void checkOrder(Wf wf, String type, Map<String, JsonNode> latest, Variant variant) {
         List<String> problems = new ArrayList<>();
         Map<String, String> after = switch (type) {
             case "aw_linear" -> Map.of("inl", "t1", "t2", "inl");
@@ -719,10 +801,17 @@ public final class Workload {
                 }
             }
         }
-        Assert.always(
-                problems.isEmpty(),
-                "a task is scheduled only after the task before it completes",
-                details("workflowId", wf.id, "type", type, "problems", problems));
+        ObjectNode d = details("workflowId", wf.id, "type", type, "problems", problems);
+        switch (variant) {
+            case REOPENED -> Assert.always(
+                    problems.isEmpty(),
+                    "a task is scheduled only after the task before it completes, after a retry or restart",
+                    d);
+            case TERMINATED -> Assert.always(
+                    problems.isEmpty(), "a task is scheduled only after the task before it completes, after a terminate", d);
+            default -> Assert.always(
+                    problems.isEmpty(), "a task is scheduled only after the task before it completes", d);
+        }
     }
 
     /** A join completes only once every task it joins on has completed. */
@@ -746,7 +835,7 @@ public final class Workload {
     }
 
     /** A completed workflow's output is what its completed tasks output. */
-    void checkOutput(Wf wf, String type, JsonNode w, Map<String, JsonNode> latest) {
+    void checkOutput(Wf wf, String type, JsonNode w, Map<String, JsonNode> latest, Variant variant) {
         JsonNode out = w.path("output");
         List<String> problems = new ArrayList<>();
         Defs.OUTPUT_FROM_TASK.getOrDefault(type, Map.of()).forEach((field, ref) -> {
@@ -791,10 +880,14 @@ public final class Workload {
             }
             default -> {}
         }
-        Assert.always(
-                problems.isEmpty(),
-                "a completed workflow's output matches its completed tasks",
-                details("workflowId", wf.id, "type", type, "problems", problems, "output", out));
+        ObjectNode d = details("workflowId", wf.id, "type", type, "problems", problems, "output", out);
+        switch (variant) {
+            case REOPENED -> Assert.always(
+                    problems.isEmpty(), "a completed workflow's output matches its completed tasks, after a retry or restart", d);
+            case TERMINATED -> Assert.always(
+                    problems.isEmpty(), "a completed workflow's output matches its completed tasks, after a terminate", d);
+            default -> Assert.always(problems.isEmpty(), "a completed workflow's output matches its completed tasks", d);
+        }
     }
 
     static Duration seconds(long s) {

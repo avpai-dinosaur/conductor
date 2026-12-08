@@ -123,7 +123,7 @@ final class Eventually {
                     String id = wf.path("workflowId").asText();
                     if (!id.isEmpty()) {
                         Assert.sometimes(true, "a start with an unknown outcome created a workflow", null);
-                        m.discover(id, e.getValue());
+                        m.discover(id, e.getValue()); // skips workflows already forgotten
                     }
                 }
             }
@@ -209,10 +209,12 @@ final class Eventually {
                     open.add(t.path("referenceTaskName").asText() + ":" + t.path("status").asText());
                 }
             }
-            Assert.always(
-                    open.isEmpty(),
-                    "every task of a finished workflow is finished once faults stop",
-                    details("workflowId", wf.id, "type", wf.type, "status", read.path("status").asText(), "open", open));
+            var d = details("workflowId", wf.id, "type", wf.type, "status", read.path("status").asText(), "open", open);
+            if (w.terminateTouched(wf, read)) {
+                Assert.always(open.isEmpty(), "every task of a finished workflow is finished once faults stop, after a terminate", d);
+            } else {
+                Assert.always(open.isEmpty(), "every task of a finished workflow is finished once faults stop", d);
+            }
         }
     }
 
@@ -246,10 +248,12 @@ final class Eventually {
                     orphans.add(id + ":" + c.path("status").asText());
                 }
             }
-            Assert.always(
-                    orphans.isEmpty(),
-                    "every sub-workflow belongs to a sub-workflow task of its parent",
-                    details("parent", wf.id, "attached", attached, "orphans", orphans));
+            var d = details("parent", wf.id, "attached", attached, "orphans", orphans);
+            if (w.terminateTouched(wf, parent)) {
+                Assert.always(orphans.isEmpty(), "every sub-workflow belongs to a sub-workflow task of its parent, after a terminate", d);
+            } else {
+                Assert.always(orphans.isEmpty(), "every sub-workflow belongs to a sub-workflow task of its parent", d);
+            }
         }
     }
 

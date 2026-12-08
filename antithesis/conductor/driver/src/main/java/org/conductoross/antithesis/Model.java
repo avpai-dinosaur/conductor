@@ -25,6 +25,9 @@ final class Model {
     /** Starts that got no answer, by correlation ID: each may or may not have created a workflow. */
     final Map<String, String> unknownStarts = new ConcurrentHashMap<>();
 
+    /** Workflows forgotten by pruning: never tracked again, since their values are gone. */
+    final Set<String> forgottenIds = ConcurrentHashMap.newKeySet();
+
     /** Tasks by ID. */
     final Map<String, TaskRec> tasks = new ConcurrentHashMap<>();
 
@@ -51,7 +54,11 @@ final class Model {
         return v;
     }
 
+    /** Tracks a workflow found through a task or a query. Returns null for a forgotten one. */
     Wf discover(String workflowId, String type) {
+        if (forgottenIds.contains(workflowId)) {
+            return null;
+        }
         return workflows.computeIfAbsent(workflowId, id -> new Wf(id, type, null, 0, false, now(), true));
     }
 
@@ -67,6 +74,7 @@ final class Model {
     /** Forgets a workflow, its tasks and its values, to keep memory bounded. */
     void forget(Wf wf) {
         wf.forgotten = true;
+        forgottenIds.add(wf.id);
         workflows.remove(wf.id);
         synchronized (wf) {
             wf.taskIds.forEach(tasks::remove);
@@ -108,6 +116,8 @@ final class Model {
 
         /** Any retry or restart sent: the workflow may run again. */
         long reopenSentAt;
+        /** A retry or restart is in flight: the driver sends one at a time per workflow. */
+        boolean reopening;
 
         /** When an acknowledged terminate was sent and acknowledged (0 if none). */
         long terminateSentAt;

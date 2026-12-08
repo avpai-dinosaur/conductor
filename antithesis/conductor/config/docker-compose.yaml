@@ -5,6 +5,10 @@ services:
     container_name: postgres
     hostname: postgres
     image: postgres:16
+    # Drop the connections of a server that died mid-transaction within ~30 s instead of the OS
+    # default of ~2 h; otherwise its row locks stall every server (antithesis/ISSUES.md).
+    command: ["postgres", "-c", "tcp_keepalives_idle=10", "-c", "tcp_keepalives_interval=5",
+              "-c", "tcp_keepalives_count=3", "-c", "idle_in_transaction_session_timeout=60s"]
     environment:
       POSTGRES_USER: conductor
       POSTGRES_PASSWORD: conductor
