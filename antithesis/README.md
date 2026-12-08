@@ -47,7 +47,8 @@ retried or restarted, or that it (or a parent's or child's) terminate touched. T
 report under the same property name with ", after a retry or restart" or ", after a terminate"
 appended; tasks left open in workflows the decider ended report with ", after it failed or timed
 out"; and workflows still unfinished after the eventually's drain report with ", with no tasks
-scheduled" or ", with a JOIN whose branches all completed" when they match those known causes. The
+scheduled", ", with a JOIN whose branches all completed", ", with every task finished" or
+", after a retry or restart" when they match those known causes. The
 main properties stay free to catch other causes. The driver sends at most one
 retry or restart at a time per workflow (concurrent retries are a known issue).
 

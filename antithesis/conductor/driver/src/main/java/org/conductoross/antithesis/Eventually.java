@@ -60,19 +60,24 @@ final class Eventually {
         List<String> noTasks = new ArrayList<>();
         List<String> joinStuck = new ArrayList<>();
         List<String> allCancelled = new ArrayList<>();
+        List<String> reopened = new ArrayList<>();
         List<String> other = new ArrayList<>();
         for (Wf wf : stuck) {
             JsonNode last;
             String line;
+            boolean wasReopened;
             synchronized (wf) {
                 last = wf.lastRead;
                 line = wf.id + " " + wf.type + " " + wf.lastStatus + " " + summary(wf.lastRead);
+                wasReopened = wf.reopenSentAt != 0;
             }
-            if (last != null && (last.path("tasks").isEmpty() || waitsOnChildWithNoTasks(last))) {
+            if (wasReopened) {
+                reopened.add(line);
+            } else if (last != null && (last.path("tasks").isEmpty() || waitsOnChildWithNoTasks(last))) {
                 noTasks.add(line);
             } else if (last != null && hasJoinReady(last)) {
                 joinStuck.add(line);
-            } else if (last != null && allTasksCancelled(last)) {
+            } else if (last != null && allTasksFinished(last)) {
                 allCancelled.add(line);
             } else {
                 other.add(line);
@@ -80,8 +85,12 @@ final class Eventually {
         }
         Assert.always(
                 allCancelled.isEmpty(),
-                "every workflow finishes once faults stop, with every task cancelled",
+                "every workflow finishes once faults stop, with every task finished",
                 details("stuck", allCancelled.size(), "sample", allCancelled.subList(0, Math.min(10, allCancelled.size()))));
+        Assert.always(
+                reopened.isEmpty(),
+                "every workflow finishes once faults stop, after a retry or restart",
+                details("stuck", reopened.size(), "sample", reopened.subList(0, Math.min(10, reopened.size()))));
         Assert.always(
                 noTasks.isEmpty(),
                 "every workflow finishes once faults stop, with no tasks scheduled",
@@ -216,14 +225,17 @@ final class Eventually {
         return m.snapshot().stream().filter(Wf::isLive).toList();
     }
 
-    /** Every task is CANCELED: a terminate that cancelled the tasks but never saved the workflow. */
-    static boolean allTasksCancelled(JsonNode workflow) {
+    /**
+     * Every task is finished although the workflow is RUNNING, e.g. a terminate that cancelled the
+     * tasks but never saved the workflow.
+     */
+    static boolean allTasksFinished(JsonNode workflow) {
         JsonNode tasks = workflow.path("tasks");
         if (tasks.isEmpty()) {
             return false;
         }
         for (JsonNode t : tasks) {
-            if (!t.path("status").asText().equals("CANCELED")) {
+            if (!isTerminalTask(t.path("status").asText())) {
                 return false;
             }
         }

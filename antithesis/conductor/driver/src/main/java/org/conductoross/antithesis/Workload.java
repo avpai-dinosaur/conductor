@@ -446,7 +446,10 @@ public final class Workload {
             long sent = Model.now();
             boolean sawCompleted;
             synchronized (wf) {
+                // Only the first terminate: once one was sent, a later one may find the workflow
+                // TERMINATED by it, and returns 200 for that, as it should.
                 sawCompleted = !wf.reopenable
+                        && wf.terminateSentAt == 0
                         && "COMPLETED".equals(wf.terminalStatus)
                         && wf.terminalSeenAt < sent;
                 if (wf.terminateSentAt == 0) {

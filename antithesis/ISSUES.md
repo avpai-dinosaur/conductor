@@ -778,3 +778,247 @@ the window; the same non-atomic `postpone` also causes the hidden-JOIN issue abo
 
 </p>
 </details>
+
+---
+
+# When two decides overlap (a decide outlives its 60 s lock lease), both schedule the same task: scheduleTask ignores the de-duplication createTasks did
+
+a workflow never schedules the same task twice
+
+The workflow execution lock is a lease (`conductor.app.lockLeaseTime`, 60 s by default). A decide
+that is blocked longer than that (here: both servers' connection pools were exhausted during
+network faults) keeps running after its lease expired, and the sweeper can take the lock and
+decide the same workflow at the same time. Postgres has a guard against two decides creating the
+same task: `PostgresExecutionDAO.createTasks` inserts a `task_scheduled` row per
+`(workflow, referenceTaskName_retryCount)` and silently skips a task whose key exists, returning
+only the tasks it created. But `WorkflowExecutorOps.scheduleTask` ignores that return value
+(`executionDAOFacade.createTasks(tasks)`, `WorkflowExecutorOps.java:2555`): it goes on to start the
+synchronous system tasks it was given and saves them with the unconditional
+`executionDAOFacade.updateTask` (an upsert, which also adds the `workflow_to_task` mapping), and
+queues the rest. So the task the guard rejected is stored anyway, and the workflow has two copies
+of the same task.
+
+Related: conductor-oss/conductor#1835 / #1836 (open PR) cover a decide that outlived its lease
+overwriting a finished *workflow*; this is the same overlap creating duplicate *tasks*, through
+the `createTasks` result being ignored.
+
+## Details
+
+* Antithesis run: [`bac5f438ed9b88ba524e36987f73a423-69-0`](https://orbitinghail.antithesis.com/run?run_id=bac5f438ed9b88ba524e36987f73a423-69-0)
+* Input hash: `2275555976239137250`
+* vtime: `197.66422015824355`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* `aw_fork` `94ee384f-...`, started by the driver (not retried, restarted or terminated). The workflow was created at server time 23:08:49.2. Both servers' Hikari pools were exhausted from about vtime 85 ("Connection is not available ... total=10, active=10"), and conductor1 was paused for 35.8 s at vtime 97.3.
+* At server time 23:10:44.36 (vtime 140.26) the conductor1 sweeper logged "Running sweeper for workflow 94ee384f-...", which it logs only after acquiring the workflow lock, while another decide of the same workflow was still in progress: it wrote the workflow's first tasks at 23:10:49.6 (Postgres `created_on`).
+* Postgres at the failure moment (psql): two `FORK` tasks with `referenceTaskName` `fork`, `seq` 1, `retryCount` 0: `ae0b9246-...` (`scheduledTime` 23:10:47.6, created 23:10:49.6, has the `task_scheduled` row `fork_0`) and `2ae990e4-...` (`scheduledTime` 23:11:04.6, created 23:11:39.8, no `task_scheduled` row, so it was stored by `updateTask`, not `createTasks`).
+
+</p>
+</details>
+
+---
+
+# The search index keeps a workflow RUNNING forever when the index write after its last update fails
+
+the search index agrees with the store once faults stop
+
+`ExecutionDAOFacade.updateWorkflow` (`ExecutionDAOFacade.java:308`) commits the workflow to the
+execution store (`executionDAO.updateWorkflow`, `:314`) and then writes the search index in a
+separate step (`indexDAO.indexWorkflow`, `:343`, its own transaction in `PostgresIndexDAO`). If the
+index write fails after the store commit (a database timeout, a connection error, the server
+dying), the exception propagates, but the store already has the new state. When that update was
+the workflow's last one, which is the case for the update that makes it terminal, nothing ever
+writes the workflow again, and nothing reconciles the index with the store. Search
+(`GET /api/workflow/search`, and the UI's workflow list) shows the old status forever, while
+`GET /api/workflow/{id}` shows the real one.
+
+Possibly the cause of conductor-oss/conductor#471 (open: "Workflow Status not mark as completed on
+Listing page", the list shows RUNNING while the details show COMPLETED; cause not identified there).
+
+## Details
+
+* Antithesis run: [`bac5f438ed9b88ba524e36987f73a423-69-0`](https://orbitinghail.antithesis.com/run?run_id=bac5f438ed9b88ba524e36987f73a423-69-0)
+* Input hash: `-756910529319584922`
+* vtime: `496.1721559660509`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* `aw_loop` `feb706cc-...`. The conductor1 sweeper (`sweeper-thread-2`) decided it during network faults; `scheduleTask` failed, and the decide ended the workflow `FAILED` ("Error scheduling tasks: [f9571c5e-...]"). At server time 23:11:32.985 the terminate logged "Error removing workflow: feb706cc-... from decider queue" and called `updateWorkflow` (the stored `endTime` and `updatedTime` are 23:11:32.985). The store write committed at 23:11:37.66 (Postgres `modified_on`). The index write did not happen: at 23:11:55.871 the same thread logged "Error running sweep for feb706cc-..., error = HikariPool-1 - Interrupted during connection acquisition".
+* At the failure moment (psql), `workflow` has status `FAILED`, `workflow_index` has status `RUNNING` with `update_time` 1970-01-01 (the row from the workflow's creation). Faults had stopped and the driver had drained every workflow; the index was re-read for 30 s.
+* Also hash `369164186226411407` vtime `680.559`: `8106046f-...` store `TIMED_OUT`, index `RUNNING`.
+
+</p>
+</details>
+
+---
+
+# Rerunning a workflow from its FORK_JOIN task leaves the FORK SCHEDULED forever
+
+every workflow finishes once faults stop
+
+`POST /api/workflow/{id}/rerun` with `reRunFromTaskId` set to a static `FORK_JOIN` task removes
+every task after the fork (`undoAfter`) and, because the FORK is a synchronous system task,
+"starts the synchronous system task directly" (`WorkflowExecutorOps.java:3036-3041`):
+`systemTaskRegistry.get(...).start(...)`. `Fork.start` is the default no-op; a FORK is only ever
+completed by `ForkJoinTaskMapper` when it is scheduled. So the FORK stays `SCHEDULED`, and every
+later decide re-derives it as pending, drops it in `dedupAndAddTasks` because it already exists,
+and never re-creates the branches. Only `FORK_JOIN_DYNAMIC` is special-cased here. The rerun
+returns 200 and the workflow stays `RUNNING` with a single `SCHEDULED` FORK forever. No faults are
+needed.
+
+## Reproduction
+
+`rerun_bugs.py` below (case A) runs a two-branch fork to completion, reruns it from the fork, and
+reads it 20 s later:
+
+```text
+A: rerun from fork -> 200; 20 s later: RUNNING [('fork', 0, 'SCHEDULED')]
+```
+
+```python
+#!/usr/bin/env python3
+# usage: rerun_bugs.py BASE_URL   (cases A and B of the two rerun issues)
+import json, sys, time, urllib.error, urllib.request
+
+BASE = sys.argv[1].rstrip("/")
+
+def call(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(BASE + path, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+def wf(wf_id): return json.loads(call("GET", f"/api/workflow/{wf_id}?includeTasks=true")[1])
+def tasks(w): return [(t["referenceTaskName"], t["retryCount"], t["status"]) for t in w["tasks"]]
+
+def work(task_type, wf_id, status="COMPLETED"):
+    while True:  # poll until a task of wf_id arrives, then update it
+        code, text = call("GET", f"/api/tasks/poll/{task_type}?workerid=repro")
+        if code == 200 and text:
+            t = json.loads(text)
+            call("POST", "/api/tasks", {"workflowInstanceId": t["workflowInstanceId"], "taskId": t["taskId"],
+                                        "status": status if t["workflowInstanceId"] == wf_id else "COMPLETED",
+                                        "outputData": {"v": 1}})
+            if t["workflowInstanceId"] == wf_id:
+                return t
+        time.sleep(0.05)
+
+def wait_status(wf_id, status):
+    for _ in range(120):
+        w = wf(wf_id)
+        if w["status"] == status:
+            return w
+        time.sleep(0.25)
+    return wf(wf_id)
+
+call("POST", "/api/metadata/taskdefs", [{"name": n, "retryCount": 1, "retryDelaySeconds": 0, "timeoutSeconds": 300,
+     "responseTimeoutSeconds": 60, "ownerEmail": "repro@example.com"} for n in ("rr_a", "rr_b")])
+call("PUT", "/api/metadata/workflow", [
+    {"name": "rr_fork", "version": 1, "schemaVersion": 2, "ownerEmail": "repro@example.com",
+     "tasks": [{"name": "fork", "taskReferenceName": "fork", "type": "FORK_JOIN",
+                "forkTasks": [[{"name": "rr_a", "taskReferenceName": "f1", "type": "SIMPLE"}],
+                              [{"name": "rr_b", "taskReferenceName": "f2", "type": "SIMPLE"}]]},
+               {"name": "join", "taskReferenceName": "join", "type": "JOIN", "joinOn": ["f1", "f2"]}]},
+    {"name": "rr_linear", "version": 1, "schemaVersion": 2, "ownerEmail": "repro@example.com",
+     "tasks": [{"name": "rr_a", "taskReferenceName": "t1", "type": "SIMPLE"},
+               {"name": "rr_b", "taskReferenceName": "t2", "type": "SIMPLE"}]}])
+
+# A: rerun from the FORK
+wf_id = call("POST", "/api/workflow/rr_fork?version=1", {})[1]
+work("rr_a", wf_id); work("rr_b", wf_id)
+w = wait_status(wf_id, "COMPLETED")
+fork_id = next(t["taskId"] for t in w["tasks"] if t["referenceTaskName"] == "fork")
+code, _ = call("POST", f"/api/workflow/{wf_id}/rerun", {"reRunFromWorkflowId": wf_id, "reRunFromTaskId": fork_id})
+time.sleep(20)
+w = wf(wf_id)
+print(f"A: rerun from fork -> {code}; 20 s later: {w['status']} {tasks(w)}")
+
+# B: rerun from a later task brings back a superseded attempt of an earlier task
+wf_id = call("POST", "/api/workflow/rr_linear?version=1", {})[1]
+work("rr_a", wf_id, "FAILED")   # t1 attempt 0 fails and is retried
+work("rr_a", wf_id)             # t1 attempt 1 completes
+work("rr_b", wf_id)             # t2 completes
+w = wait_status(wf_id, "COMPLETED")
+print(f"B: before the rerun: {w['status']} {tasks(w)}")
+t2_id = next(t["taskId"] for t in w["tasks"] if t["referenceTaskName"] == "t2")
+code, _ = call("POST", f"/api/workflow/{wf_id}/rerun", {"reRunFromWorkflowId": wf_id, "reRunFromTaskId": t2_id})
+time.sleep(2)
+w = wf(wf_id)
+print(f"B: rerun from t2 -> {code}; then: {w['status']} {tasks(w)}")
+code, text = call("GET", "/api/tasks/poll/rr_a?workerid=repro")
+if code == 200 and text:
+    t = json.loads(text)
+    print(f"B: poll rr_a handed out {t['referenceTaskName']} retryCount={t['retryCount']} of workflow {t['workflowInstanceId']}")
+```
+
+## Details
+
+* Antithesis run: [`bac5f438ed9b88ba524e36987f73a423-69-0`](https://orbitinghail.antithesis.com/run?run_id=bac5f438ed9b88ba524e36987f73a423-69-0)
+* Input hash: `-3581441279438904465`
+* vtime: `322.188`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* `aw_fork` `ff35a132-...` was `COMPLETED`; at server time 23:09:35.233 (no faults active) the driver reran it from task `fork`. Postgres at the failure moment: workflow `RUNNING` (`previousStatus` `COMPLETED`), its only task `fork` `0f13f376-...` `SCHEDULED`, `startTime` 0, last modified 23:09:35.237; the decider entry is present and the sweeper swept it at vtime 101.1, 192.1 and 253.1 without effect.
+* Same state: hash `4127984811588972912` vtime `358.378` (`836c00dd-...`, `8e73212b-...`).
+* Related but different: conductor-oss/conductor#310 (rerun from a task inside a fork deletes the other branches).
+
+</p>
+</details>
+
+---
+
+# A rerun re-dispatches superseded attempts of earlier tasks (failed or timed-out attempts that were already retried)
+
+every workflow finishes once faults stop
+
+`finalizeRerun` (`WorkflowExecutorOps.java:3086`) resets, re-saves and re-queues every task for
+which `StandardDriver.runsAgainOnRerun` is true (`StandardDriver.java:217`: terminal and not
+successful), other than the rerun task itself (`:3124`). That includes attempts that failed or
+timed out **and were already retried** by later attempts that completed: rerunning a workflow from
+a later task resets those old attempts to `SCHEDULED` and hands them to workers again, so steps
+that already succeeded (as a later attempt) run a second time.
+
+It can also hang the workflow: the reset attempt keeps `retried=true`, and `DeciderService.decide`
+skips retried tasks (`DeciderService.java:157`), so if its worker never answers, no response
+timeout fires for it, and the workflow cannot complete (`checkTasksForWorkflowCompletion` waits
+for it). The sweeper's repair only re-queues `SCHEDULED` tasks, so once it is `IN_PROGRESS`, the
+workflow stays `RUNNING` forever.
+
+## Reproduction
+
+Case B of `rerun_bugs.py` in the issue above: `t1` attempt 0 fails, attempt 1 completes, `t2`
+completes; a rerun from `t2` resets `t1` attempt 0 and a poll hands it out again:
+
+```text
+B: before the rerun: COMPLETED [('t1', 0, 'FAILED'), ('t1', 1, 'COMPLETED'), ('t2', 0, 'COMPLETED')]
+B: rerun from t2 -> 200; then: RUNNING [('t1', 0, 'SCHEDULED'), ('t1', 1, 'COMPLETED'), ('t2', 0, 'SCHEDULED')]
+B: poll rr_a handed out t1 retryCount=0 of workflow 1e605a13-7bb6-42ec-af4e-25a23ca08b27
+```
+
+## Details
+
+* Antithesis run: [`bac5f438ed9b88ba524e36987f73a423-69-0`](https://orbitinghail.antithesis.com/run?run_id=bac5f438ed9b88ba524e36987f73a423-69-0)
+* Input hash: `-8413495321397590462`
+* vtime: `527.310`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* `aw_fork` `1faec35b-...` was `COMPLETED` with attempts #0 and #1 of `f1`, `f2`, `f3` `TIMED_OUT` (retried) and #2 `COMPLETED`. At server time 23:10:47.353 it was rerun (from `t3`). All six old attempts were reset to `SCHEDULED` (all with `startTime` 23:10:47.357) and queued; the driver completed five, and `f3#1` (`9691afb6-...`, polled at 23:10:48.518) was never answered.
+* Postgres at the failure moment: workflow `RUNNING`, `f3#1` `IN_PROGRESS` with `retried=true` and no queue message, decider entry present, no lock row; swept about once a second from vtime 270 to 319 without effect.
+
+</p>
+</details>
