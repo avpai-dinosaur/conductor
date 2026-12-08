@@ -19,7 +19,7 @@ main system tasks: `aw_linear` (SIMPLE, INLINE, SIMPLE), `aw_fork` (FORK_JOIN/JO
 (DO_WHILE), `aw_sub` (SUB_WORKFLOW of `aw_linear`) and `aw_wait` (WAIT, signalled). Its rules start
 workflows, poll (single and batch), update tasks (COMPLETED, FAILED, IN_PROGRESS with callback,
 FAILED_WITH_TERMINAL_ERROR, abandon; `/tasks` and `/tasks/update-v2`; sometimes sent twice),
-signal waits, terminate, pause and resume, retry and restart (only on workflows marked
+signal waits, terminate, pause and resume, retry, restart and rerun (only on workflows marked
 reopenable at start), force decides, requeue sweeps, and read workflows. Every completed task
 outputs a unique value, so each output can be traced to the update that sent it.
 
@@ -55,7 +55,8 @@ The **eventually** (a rare rule) stops faults, waits for both servers, then work
 task, signals waits and resumes paused workflows, and asserts: *the servers serve requests again
 once faults stop*, *every workflow finishes once faults stop*, *every task of a finished workflow
 is finished once faults stop*, and *every sub-workflow belongs to a sub-workflow task of its
-parent*. Then it exits, ending the timeline.
+parent*, and *the search index agrees with the store once faults stop* (status of every finished
+workflow, via `GET /api/workflow/search`). Then it exits, ending the timeline.
 
 **SUT assertions.** A separate commit adds the Antithesis Java SDK to `conductor-core` and
 `conductor-postgres-persistence` and `Assert.reachable` calls on branches that only faults or races

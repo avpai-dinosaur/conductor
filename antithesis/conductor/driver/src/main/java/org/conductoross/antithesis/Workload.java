@@ -530,10 +530,28 @@ public final class Workload {
                 wf.terminalStatus = null;
                 wf.terminalSeenAt = 0;
             }
-            boolean retry = tc.draw(booleans());
-            Http.Resp r = retry
-                    ? Http.post(srv + "/api/workflow/" + wf.id + "/retry", null)
-                    : Http.post(srv + "/api/workflow/" + wf.id + "/restart", null);
+            String op = tc.draw(sampledFrom(List.of("retry", "restart", "rerun")));
+            Http.Resp r;
+            if (op.equals("rerun")) {
+                // Rerun from one of the tasks of the last read, or from the start without one.
+                JsonNode last;
+                synchronized (wf) {
+                    last = wf.lastRead;
+                }
+                List<String> taskIds = new ArrayList<>();
+                if (last != null) {
+                    last.path("tasks").forEach(t -> taskIds.add(t.path("taskId").asText()));
+                }
+                Map<String, Object> req = new LinkedHashMap<>();
+                req.put("reRunFromWorkflowId", wf.id);
+                if (!taskIds.isEmpty() && tc.draw(booleans(0.8))) {
+                    req.put("reRunFromTaskId", taskIds.get(tc.draw(integers().min(0).max(taskIds.size() - 1))));
+                }
+                r = Http.post(srv + "/api/workflow/" + wf.id + "/rerun", req);
+            } else {
+                r = Http.post(srv + "/api/workflow/" + wf.id + "/" + op, null);
+            }
+            boolean retry = op.equals("retry");
             synchronized (wf) {
                 if (r.ok()) {
                     wf.lastStatus = "RUNNING";
@@ -541,7 +559,8 @@ public final class Workload {
                 // An unknown outcome may still take effect: keep the workflow from another reopen.
                 wf.reopening = r.unknown();
             }
-            Assert.sometimes(r.ok(), "a finished workflow is reopened", details("retry", retry));
+            Assert.sometimes(r.ok(), "a finished workflow is reopened", details("op", op, "retry", retry));
+            Assert.sometimes(r.ok() && op.equals("rerun"), "a finished workflow is rerun", null);
         });
     }
 

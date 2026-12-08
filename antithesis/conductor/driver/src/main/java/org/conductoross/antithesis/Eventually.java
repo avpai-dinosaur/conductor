@@ -88,8 +88,9 @@ final class Eventually {
                 "every workflow finishes once faults stop",
                 details("stuck", other.size(), "sample", other.subList(0, Math.min(10, other.size()))));
 
-        checkFinished();
+        Map<String, String> finished = checkFinished();
         checkSubWorkflows();
+        checkIndex(finished);
         log("eventually: ending the timeline");
         System.exit(0);
     }
@@ -242,13 +243,22 @@ final class Eventually {
         return false;
     }
 
-    /** Once faults stop and every workflow has finished, every task of every finished workflow is finished. */
-    void checkFinished() {
+    /**
+     * Once faults stop and every workflow has finished, every task of every finished workflow is
+     * finished. Returns the status of each finished workflow the driver didn't reopen.
+     */
+    Map<String, String> checkFinished() {
         String srv = w.servers.get(0);
+        Map<String, String> finished = new java.util.LinkedHashMap<>();
         for (Wf wf : m.snapshot()) {
             JsonNode read = w.readAndCheck(wf, srv);
             if (read == null || !isTerminal(read.path("status").asText())) {
                 continue;
+            }
+            synchronized (wf) {
+                if (wf.reopenSentAt == 0) {
+                    finished.put(wf.id, read.path("status").asText());
+                }
             }
             List<String> open = new ArrayList<>();
             for (JsonNode t : read.path("tasks")) {
@@ -268,6 +278,53 @@ final class Eventually {
                 Assert.always(open.isEmpty(), "every task of a finished workflow is finished once faults stop", d);
             }
         }
+        return finished;
+    }
+
+    /**
+     * The search index agrees with the execution store about every finished workflow, once faults
+     * stop. Nothing changes these workflows any more, so the index has had every write it will get;
+     * the check retries briefly in case indexing is asynchronous.
+     */
+    void checkIndex(Map<String, String> finished) {
+        if (finished.isEmpty()) {
+            return;
+        }
+        String srv = w.servers.get(0);
+        List<String> ids = new ArrayList<>(finished.keySet());
+        Map<String, String> indexed = new java.util.HashMap<>();
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        List<String> mismatches;
+        do {
+            for (int i = 0; i < ids.size(); i += 50) {
+                List<String> chunk = ids.subList(i, Math.min(ids.size(), i + 50));
+                String query = java.net.URLEncoder.encode(
+                        "workflowId IN (" + String.join(",", chunk) + ")", java.nio.charset.StandardCharsets.UTF_8);
+                Http.Resp r = Http.get(srv + "/api/workflow/search?start=0&size=100&query=" + query);
+                JsonNode results = r.ok() && r.json() != null ? r.json().path("results") : null;
+                if (results != null) {
+                    for (JsonNode s : results) {
+                        indexed.put(s.path("workflowId").asText(), s.path("status").asText());
+                    }
+                }
+            }
+            mismatches = new ArrayList<>();
+            for (String id : ids) {
+                String got = indexed.get(id);
+                if (!finished.get(id).equals(got)) {
+                    mismatches.add(id + " store=" + finished.get(id) + " index=" + got);
+                }
+            }
+            if (mismatches.isEmpty()) {
+                break;
+            }
+            sleep(2000);
+        } while (System.nanoTime() < deadline);
+        Assert.always(
+                mismatches.isEmpty(),
+                "the search index agrees with the store once faults stop",
+                details("checked", ids.size(), "mismatches", mismatches.size(),
+                        "sample", mismatches.subList(0, Math.min(10, mismatches.size()))));
     }
 
     /**
