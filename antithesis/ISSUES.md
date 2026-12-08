@@ -698,3 +698,83 @@ after the server restarted: GET -> 404
 
 </p>
 </details>
+
+---
+
+# A terminate that fails after cancelling the tasks leaves the workflow RUNNING, and nothing evaluates it again
+
+every workflow finishes once faults stop
+
+`terminateWorkflow(WorkflowModel, ...)` cancels the non-terminal tasks first: `cancelNonTerminalTasks`
+writes each task `CANCELED` and then removes the workflow from `_deciderQueue`
+(`WorkflowExecutorOps.java:2048`). Only after that does it save the workflow as `TERMINATED`
+(`executionDAOFacade.updateWorkflow(workflow)`, `:896`). If that save fails (a database timeout) or
+the server dies in between, the stored workflow stays `RUNNING`, its tasks are `CANCELED`, and it
+has no decider-queue entry, so the sweeper never sees it again. It stays `RUNNING` forever, and a
+parent waiting on it hangs too.
+
+The decide path reaches this too: when a start's first decide cannot schedule its tasks
+(`scheduleTask` → `TerminateWorkflowException`), it terminates the new workflow through the same
+method. The start then tries to remove the workflow, which can fail for the same reason, and
+the client gets a 500 for a workflow that now exists, `RUNNING`, forever.
+
+Saving the terminal status before dropping the decider-queue entry (or dropping the entry last,
+after the save succeeded) would let the sweeper finish the job.
+
+Related: conductor-oss/conductor#1839 (open) reports the same end state, a `RUNNING` workflow
+with no `_deciderQueue` entry, for a start that fails between its writes. This is a different
+write order, in terminate.
+
+## Details
+
+* Antithesis run: [`3bb940459df538911b62b45accc4e811-69-0`](https://orbitinghail.antithesis.com/run?run_id=3bb940459df538911b62b45accc4e811-69-0)
+* Input hash: `-5737502436483899932`
+* vtime: `523.038`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* Representative: `aw_linear` `c066892e-...`, started on conductor2 (thread `exec-10`) at about vtime 185.9. At 191.97 `scheduleTask` → `createTasks` failed with Hikari pool exhaustion ("total=10, active=10, waiting=13"), logging "Execution terminated of workflow: aw_linear.1/c066892e...". The cancel wrote `t1` `CANCELED` (Postgres `modified_on` 22:28:17.6) and removed the decider entry; at 207.85 `updateWorkflow` timed out ("Unable to start workflow: aw_linear"), and at 212.85 the start's cleanup failed too ("Could not remove the workflowId: c066892e..."). Postgres at vtime 523 (psql at the failure moment): status `RUNNING`, `t1` `CANCELED`, no `queue_message` row. No sweeper line mentions the workflow again.
+* Same end state with a server death in between: hash `-9115269340665486406` vtime `634.613`, `aw_linear` `23a5cc21-...`: `t1` written `CANCELED` at ~378.4, conductor2 stopped before saving `TERMINATED` (container died at 384.06).
+* Counter-example showing the order matters: on the same server, `aw_loop` `9b7a7c13`'s cancel failed at the task write (199.6), before the decider entry was removed, and the sweeper later finished it (`TERMINATED` at 335.8).
+
+</p>
+</details>
+
+---
+
+# Starting a sub-workflow can lose its only decider-queue entry: the child stays RUNNING with no tasks, and its parent hangs
+
+every workflow finishes once faults stop
+
+`startWorkflowIdempotent` (used for every `SUB_WORKFLOW` launch) creates the child with
+`createAndQueueEvaluationWithLock`: `createWorkflow` writes the row and a default `_deciderQueue`
+entry, then `expediteLazyWorkflowEvaluation` (`WorkflowExecutorOps.java:3258`) moves that entry
+forward with `queueDAO.postpone`. `PostgresQueueDAO` does not override `postpone`, so this is the
+default `remove` followed by `push` (`QueueDAO.java:188-189`), two separate transactions. If the
+`push` fails after the `remove` committed (here: Postgres was killed), the catch at `:3421` logs
+"Unable to expedite evaluation for newly created workflow {}, leaving default decider queue entry
+in place", which is no longer true: the entry is gone. The child is `RUNNING` with no tasks and no
+decider entry, so nothing ever evaluates it. The parent's `SUB_WORKFLOW` task stays
+`IN_PROGRESS`: the sweeper repairs a sub-workflow task only when the child is terminal, and
+nothing re-queues a child from its parent.
+
+A single-statement `postpone` for Postgres (an `UPDATE ... SET deliver_on` / upsert) would remove
+the window; the same non-atomic `postpone` also causes the hidden-JOIN issue above.
+
+## Details
+
+* Antithesis run: [`3bb940459df538911b62b45accc4e811-69-0`](https://orbitinghail.antithesis.com/run?run_id=3bb940459df538911b62b45accc4e811-69-0)
+* Input hash: `7821351992329169315`
+* vtime: `365.169`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* Parent `aw_sub` `46079844-...`, child `6b69109d-abf5-3030-...`. At about vtime 59.4 conductor1's SUB_WORKFLOW worker created the child (row plus decider entry) and `expediteLazyWorkflowEvaluation` called `postpone`; the `remove` committed. conductor1 was paused 69.5–80.6 and Postgres was killed at 80.56; at 80.60 the `push` failed with EOF and the server logged "Unable to expedite evaluation ... leaving default decider queue entry in place". At 120.55 conductor2 re-ran the task and attached the parent to the existing `RUNNING` child.
+* Postgres at vtime 365 (psql at the failure moment): the child is `RUNNING` with no tasks and no `queue_message` row; no sweeper line ever mentions it. The parent is in the decider queue and was swept at 177.8, 241.5 and 357.8 without effect; its `sub` task stays `IN_PROGRESS`.
+
+</p>
+</details>

@@ -59,6 +59,7 @@ final class Eventually {
         // the main property catches the rest.
         List<String> noTasks = new ArrayList<>();
         List<String> joinStuck = new ArrayList<>();
+        List<String> allCancelled = new ArrayList<>();
         List<String> other = new ArrayList<>();
         for (Wf wf : stuck) {
             JsonNode last;
@@ -67,14 +68,20 @@ final class Eventually {
                 last = wf.lastRead;
                 line = wf.id + " " + wf.type + " " + wf.lastStatus + " " + summary(wf.lastRead);
             }
-            if (last != null && last.path("tasks").isEmpty()) {
+            if (last != null && (last.path("tasks").isEmpty() || waitsOnChildWithNoTasks(last))) {
                 noTasks.add(line);
             } else if (last != null && hasJoinReady(last)) {
                 joinStuck.add(line);
+            } else if (last != null && allTasksCancelled(last)) {
+                allCancelled.add(line);
             } else {
                 other.add(line);
             }
         }
+        Assert.always(
+                allCancelled.isEmpty(),
+                "every workflow finishes once faults stop, with every task cancelled",
+                details("stuck", allCancelled.size(), "sample", allCancelled.subList(0, Math.min(10, allCancelled.size()))));
         Assert.always(
                 noTasks.isEmpty(),
                 "every workflow finishes once faults stop, with no tasks scheduled",
@@ -207,6 +214,39 @@ final class Eventually {
 
     List<Wf> liveWorkflows() {
         return m.snapshot().stream().filter(Wf::isLive).toList();
+    }
+
+    /** Every task is CANCELED: a terminate that cancelled the tasks but never saved the workflow. */
+    static boolean allTasksCancelled(JsonNode workflow) {
+        JsonNode tasks = workflow.path("tasks");
+        if (tasks.isEmpty()) {
+            return false;
+        }
+        for (JsonNode t : tasks) {
+            if (!t.path("status").asText().equals("CANCELED")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** An unfinished SUB_WORKFLOW task whose child is RUNNING with no tasks. */
+    boolean waitsOnChildWithNoTasks(JsonNode workflow) {
+        for (JsonNode t : workflow.path("tasks")) {
+            if (t.path("taskType").asText().equals("SUB_WORKFLOW")
+                    && !isTerminalTask(t.path("status").asText())
+                    && t.hasNonNull("subWorkflowId")) {
+                JsonNode child = Http.get(w.servers.get(0) + "/api/workflow/" + t.path("subWorkflowId").asText()
+                                + "?includeTasks=true")
+                        .json();
+                if (child != null
+                        && "RUNNING".equals(child.path("status").asText())
+                        && child.path("tasks").isEmpty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** A JOIN still in progress although the latest attempt of every task it joins on completed. */
