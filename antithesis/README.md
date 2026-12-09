@@ -92,4 +92,5 @@ Launches use `--fault-tolerance high_availability --fault-exclusions '^driver$'`
 
 ### Findings
 
-See `ISSUES.md`.
+See `ISSUES.md`. Standalone reproducers for the issues that have one are in `conductor/repro/`
+(`conductor/repro/run.sh <script>` runs one against a single local server, no faults).

@@ -8,6 +8,9 @@ github.int.exe.xyz) could not be searched from this machine, so status there is 
 Runs referenced below are on the `orbitinghail` tenant. Source line numbers refer to the base commit
 `40f8cb976` (the `antithesis-workload` branch adds assertion lines, so its numbers are a few higher).
 
+The reproducers are also committed in `conductor/repro/` (see its README; `run.sh` starts a single
+server and runs one).
+
 | # | Issue | Upstream status | Standalone reproducer |
 | --- | --- | --- | --- |
 | 1 | Terminate acts on a snapshot read before the workflow lock | Related: #291 (open) covers one consequence | Yes (97/150, no faults) |
