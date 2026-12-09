@@ -699,7 +699,8 @@ public final class Workload {
                 dups.add(key + ":" + t.path("taskId").asText());
             }
             JsonNode prev = latest.get(ref);
-            if (prev == null || t.path("seq").asInt() > prev.path("seq").asInt()) {
+            // Ties: Conductor keeps the last of equal seqs (PostgresExecutionDAO sorts stably).
+            if (prev == null || t.path("seq").asInt() >= prev.path("seq").asInt()) {
                 latest.put(ref, t);
             }
             checkTask(wf, t, t0, t1, reopened, terminated, status);
@@ -719,7 +720,7 @@ public final class Workload {
                 details("type", type));
 
         checkOrder(wf, type, latest, variant);
-        checkJoin(wf, type, tasks, latest);
+        checkJoin(wf, type, tasks, latest, variant);
         if (status.equals("COMPLETED")) {
             checkOutput(wf, type, w, latest, variant);
         }
@@ -732,7 +733,10 @@ public final class Workload {
                 }
             }
             ObjectNode d = details("workflowId", wf.id, "type", type, "status", status, "open", open);
-            if (terminated) {
+            if (variant == Variant.REOPENED) {
+                Assert.always(
+                        open.isEmpty(), "every task of a finished workflow is finished, after a retry or restart", d);
+            } else if (terminated) {
                 Assert.always(open.isEmpty(), "every task of a finished workflow is finished, after a terminate", d);
             } else if (endedByDecider(status)) {
                 Assert.always(
@@ -780,6 +784,9 @@ public final class Workload {
                         "first", rec.seenCompletedValue, "now", value);
                 if (terminated) {
                     Assert.always(kept, "a completed task stays completed, after a terminate", d);
+                } else if (status.equals("TIMED_OUT")) {
+                    // A decide's response timeout can overwrite a worker's completion (ISSUES.md).
+                    Assert.always(kept, "a completed task stays completed, after a response timeout", d);
                 } else {
                     Assert.always(kept, "a completed task stays completed", d);
                 }
@@ -861,22 +868,35 @@ public final class Workload {
     }
 
     /** A join completes only once every task it joins on has completed. */
-    void checkJoin(Wf wf, String type, JsonNode tasks, Map<String, JsonNode> latest) {
+    void checkJoin(Wf wf, String type, JsonNode tasks, Map<String, JsonNode> latest, Variant variant) {
         for (JsonNode t : tasks) {
             if (!t.path("taskType").asText().equals("JOIN") || !completed(t)) {
                 continue;
             }
             List<String> open = new ArrayList<>();
+            boolean timedOutBranch = false;
             for (JsonNode on : t.path("workflowTask").path("joinOn")) {
                 JsonNode branch = latest.get(on.asText());
                 if (!completed(branch)) {
                     open.add(on.asText() + ":" + (branch == null ? "absent" : branch.path("status").asText()));
+                    for (JsonNode a : tasks) {
+                        timedOutBranch |= a.path("referenceTaskName").asText().equals(on.asText())
+                                && a.path("status").asText().equals("TIMED_OUT");
+                    }
                 }
             }
-            Assert.always(
-                    open.isEmpty(),
-                    "a join completes only after every branch completes",
-                    details("workflowId", wf.id, "type", type, "open", open));
+            ObjectNode d = details("workflowId", wf.id, "type", type, "open", open);
+            if (variant == Variant.REOPENED) {
+                Assert.always(open.isEmpty(), "a join completes only after every branch completes, after a retry or restart", d);
+            } else if (variant == Variant.TERMINATED) {
+                Assert.always(open.isEmpty(), "a join completes only after every branch completes, after a terminate", d);
+            } else if (timedOutBranch) {
+                // The JOIN saw a completion that a decide's response timeout then overwrote (ISSUES.md).
+                Assert.always(
+                        open.isEmpty(), "a join completes only after every branch completes, after a response timeout", d);
+            } else {
+                Assert.always(open.isEmpty(), "a join completes only after every branch completes", d);
+            }
         }
     }
 

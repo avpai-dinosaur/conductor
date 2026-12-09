@@ -7,7 +7,7 @@ the execution store, the task and decider queues, the index and the workflow exe
 (`conductor.workflow-execution-lock.type=postgres`). Antithesis kills, pauses and partitions all
 three containers while the driver runs workflows through them. The server config is
 `conductor/server/conductor.properties`. Postgres runs with TCP keepalives (10 s idle, 3 probes 5 s
-apart) and `idle_in_transaction_session_timeout=60s`, so that a server killed mid-transaction
+apart), `tcp_user_timeout=30000` and `idle_in_transaction_session_timeout=60s`, so that a server killed mid-transaction
 doesn't hold row locks for the OS default of ~2 h (see `ISSUES.md`), and the servers' JDBC URL sets
 `connectTimeout`, `loginTimeout` and `socketTimeout`, since pgjdbc has none by default and a login to
 a restarted Postgres's old address otherwise hangs for 15+ minutes. The server entrypoint (bash) restarts
@@ -48,7 +48,8 @@ outputs a unique value, so each output can be traced to the update that sent it.
 retried or restarted, or that it (or a parent's or child's) terminate touched. Those workflows
 report under the same property name with ", after a retry or restart" (any retry, restart or
 rerun) or ", after a terminate" appended; tasks left open in workflows the decider ended report with ", after it failed or timed
-out"; and workflows still unfinished after the eventually's drain report with ", with no tasks
+out"; a completed task later read as TIMED_OUT, and a JOIN completed over a branch with a timed-out
+attempt, report with ", after a response timeout"; and workflows still unfinished after the eventually's drain report with ", with no tasks
 scheduled", ", with a JOIN whose branches all completed", ", with every task finished" or
 ", after a retry or restart" when they match those known causes. The
 main properties stay free to catch other causes. The driver sends at most one retry, restart or

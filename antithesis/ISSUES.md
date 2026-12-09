@@ -22,6 +22,7 @@ Runs referenced below are on the `orbitinghail` tenant.
 | 11 | Search index left RUNNING when the last index write fails | Possibly the cause of #471 (open) | No |
 | 12 | Rerun from a FORK_JOIN task leaves the FORK SCHEDULED forever | New | Yes (no faults) |
 | 13 | Rerun re-dispatches superseded attempts of earlier tasks | New | Yes (no faults) |
+| 14 | A decide's response timeout overwrites a worker's COMPLETED | New | No |
 
 Upstream conductor-oss/conductor#1839 (workflow left RUNNING with no decider-queue entry when a
 start fails between its writes) was also hit in every run; it is not repeated here.
@@ -356,6 +357,7 @@ attempt 10 (retry codes [204, 204]): workflow 18c1890a-2cce-4e8d-94c6-db2a07237c
 * 8 of the 15 failing checks of this property in the run have a logged pair of concurrent retries (e.g. workflows `619f716a` at 44.452/44.454 on conductor1/conductor2, `05ba97c6` at 39.620/39.622). 6 more match a restart overlapping a retry (restart logs nothing, so this pairing is inferred from the duplicated `#0` attempts).
 * Wrong output: hash `-7486404948491661519` vtime `53.093` (`a completed workflow's output matches its completed tasks`), workflow `f54b9dbd-...`.
 * Related but different: conductor-oss/conductor#1892 (a single retry stores RUNNING before its task changes, racing a decide).
+* `rerunWF` takes no lock either: it saves the workflow `RUNNING` before it resets the rerun task and removes the tasks after it, so a decide in between can complete the workflow again with its old output before the rerun's changes land (seen in soak run `bac5f438ed9b88ba524e36987f73a423-69-0`, hash `2491782291544985955` vtime `40.83`: `aw_wait` `536f543f-...` read `COMPLETED` with `w` `IN_PROGRESS` and `t5` gone).
 
 </p>
 </details>
@@ -433,6 +435,7 @@ unrelated request fails after 30 s instead.)
 
 * conductor2 was partitioned from Postgres at vtime 37.75 and killed at 39.10. At the failure moment `pg_stat_activity` still showed all 10 of the old conductor2's backends (10.89.0.4), 8 of them "idle in transaction"; pid 96 held an uncommitted `UPDATE poll_data`. The restarted servers' polls were queued behind it (`pid 109 blocked_by {96}`, then 19 more behind 109).
 * Both restarted servers' pools were exhausted by vtime ~124 and ~134; from then on every database call timed out, including the sweeper and every read of the stuck workflow `f50582e3-...` (an `aw_loop` whose first decide's transaction was also left open by the dead server). After faults stopped, the workflow stayed `RUNNING` with no tasks for the whole 4-minute drain.
+* The same dead-connection effect blocks server startup: Conductor runs Flyway with a session-level advisory lock (`flyway.postgresql.transactional.lock=false`, `PostgresConfiguration.java:85`, needed for `CREATE INDEX CONCURRENTLY`). In soak run `bac5f438ed9b88ba524e36987f73a423-69-0` (hash `8894064642189484969`, vtime 583.45), conductor2 was killed during startup at vtime 252.56 while holding that lock; Postgres kept the dead connection (unacknowledged data, so TCP keepalive did not apply) and both servers failed every startup for over 5 minutes with "Number of retries exceeded while attempting to acquire PostgreSQL advisory lock". Postgres `tcp_user_timeout` bounds this.
 * Other failures of this property in the run are conductor-oss/conductor#1839 (workflow left `RUNNING` with no tasks when a start fails between its writes), e.g. hash `1405573213749186913` vtime `350.97`.
 
 </p>
@@ -539,6 +542,7 @@ attempt 1: workflow d9b7012c-... TIMED_OUT tasks=[('fork', 0, 'COMPLETED'), ('a'
 
 * Representative: `aw_fork` `0a574b2f-...`. At vtime 252.58 the conductor1 sweeper logged "Execution terminated of workflow ... TerminateWorkflowException: Task df76ec6f ... TIMED_OUT ... responseTimeout" from `DeciderService.decide`'s retry; in the same pass branch `f3` (`b34dda9a`, earlier by seq, retries left) had been timed out in memory. The workflow ended `TIMED_OUT` with `f3` `IN_PROGRESS`; at 308.13 the worker's `COMPLETED` for `b34dda9a` got 200 and was ignored. Properties failed at 330.47: `every task of a finished workflow is finished` and `an acknowledged task completion is never undone`.
 * Partial-save variant: hash `-6692477749939064295` vtime `442.31` (`aw_linear` `15dc3c08-...`): a sweep's `updateTasks` failed on a Hikari timeout after queueing the retry `t1#2`, leaving `t1#1` `IN_PROGRESS`; the next decide ended the workflow `TIMED_OUT` with `t1#1` still open.
+* The partial save can also complete a workflow with the wrong output: in soak run `bac5f438ed9b88ba524e36987f73a423-69-0` (hash `1865903383710233436` vtime `134.18`, `aw_linear` `48136e03-...`), a sweep created `t1#1` but failed to save `t1#0` as timed out; the worker then completed `t1#0`, the decider moved on, and `inl` resolved `${t1.output.v}` against the latest attempt `t1#1` (no output yet), so the workflow completed with `"i": null`.
 * A transient database error in `scheduleTask` also ends the workflow `FAILED` (hash `1866491176821412312` vtime `276.65`); conductor-oss/conductor#1857 (open) proposes retrying the decide instead, but not the missing save above.
 
 </p>
@@ -1038,6 +1042,46 @@ B: poll rr_a handed out t1 retryCount=0 of workflow 1e605a13-7bb6-42ec-af4e-25a2
 
 * `aw_fork` `1faec35b-...` was `COMPLETED` with attempts #0 and #1 of `f1`, `f2`, `f3` `TIMED_OUT` (retried) and #2 `COMPLETED`. At server time 23:10:47.353 it was rerun (from `t3`). All six old attempts were reset to `SCHEDULED` (all with `startTime` 23:10:47.357) and queued; the driver completed five, and `f3#1` (`9691afb6-...`, polled at 23:10:48.518) was never answered.
 * Postgres at the failure moment: workflow `RUNNING`, `f3#1` `IN_PROGRESS` with `retried=true` and no queue message, decider entry present, no lock row; swept about once a second from vtime 270 to 319 without effect.
+
+</p>
+</details>
+
+---
+
+# A decide's response timeout overwrites a worker's COMPLETED: the task flips to TIMED_OUT and runs again
+
+a completed task stays completed
+
+A decide (holding the workflow lock) finds a task past its `responseTimeoutSeconds`, marks it
+`TIMED_OUT` on its in-memory copy (`DeciderService.java:218-219`, queued for saving at `:236`),
+creates the retry attempt (`scheduleTask` → `createTasks`), and finally saves the old attempt with
+the unconditional `executionDAOFacade.updateTasks` → `updateTask` (`WorkflowExecutorOps.java:1872`,
+`ExecutionDAOFacade.java:623/564`). A worker's `POST /api/tasks` takes no workflow lock; its own
+write is conditional (`updateTaskIfNotTerminal`) so that, in the code's words, a finished task
+"is never undone". But when the worker's `COMPLETED` lands after the decide read the task and
+before the decide saves it, the decide's save overwrites it: the task goes from `COMPLETED` (with
+the worker's output, already visible to readers) to `TIMED_OUT` with no output, and its retry
+attempt runs the step again. A JOIN evaluated in between (JOINs are evaluated without the
+workflow lock) can complete on the overwritten attempt, so the workflow moves past the JOIN while
+the branch's latest attempt is still running.
+
+This is the same unconditional save from a stale copy as the terminate issue above, on the
+decide path. A decide is slow enough for this when the database is slow (here: network faults
+between the server and Postgres); the 60 s lock lease does not have to expire.
+
+## Details
+
+* Antithesis run: [`bac5f438ed9b88ba524e36987f73a423-69-0`](https://orbitinghail.antithesis.com/run?run_id=bac5f438ed9b88ba524e36987f73a423-69-0)
+* Input hash: `7269395476350481555`
+* vtime: `49.005`
+* Version: `40f8cb976` (with the Antithesis assertions of `26ebc1ac3`)
+
+<details><summary>Evidence</summary>
+<p>
+
+* `aw_fork` `3fd4e6e7-...`: a conductor1 sweep of the workflow started at vtime 39.69 and stalled through conductor1 clogs and partitions (40.2–45); the workflow was under 30 s old, so the lock lease had not expired. The worker's `COMPLETED` of `f3` (output `v=9`) was acknowledged and read back as `COMPLETED`; the decide then saved `f3` as `TIMED_OUT` with no output, which the next read showed.
+* Same: hash `3864063445736496537` vtime `245.05` (`e40c4b30-...` `t1`), where a conductor2 sweep held the lock across conductor2–Postgres partitions (another sweep logged "Couldn't acquire lock" at 235.8).
+* JOIN consequence: hash `7909817344979682414` vtime `91.74` (`aw_fork` `1b5e995b-...`): the JOIN `COMPLETED` while `f3`'s latest attempt was `SCHEDULED`/`IN_PROGRESS` (property `a join completes only after every branch completes`, 13 failing reads of this workflow).
 
 </p>
 </details>

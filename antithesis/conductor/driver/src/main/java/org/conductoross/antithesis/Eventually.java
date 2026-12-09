@@ -266,7 +266,7 @@ final class Eventually {
         java.util.Map<String, JsonNode> latest = new java.util.HashMap<>();
         for (JsonNode t : workflow.path("tasks")) {
             JsonNode prev = latest.get(t.path("referenceTaskName").asText());
-            if (prev == null || t.path("seq").asInt() > prev.path("seq").asInt()) {
+            if (prev == null || t.path("seq").asInt() >= prev.path("seq").asInt()) {
                 latest.put(t.path("referenceTaskName").asText(), t);
             }
         }
