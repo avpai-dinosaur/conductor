@@ -8,7 +8,9 @@ the execution store, the task and decider queues, the index and the workflow exe
 three containers while the driver runs workflows through them. The server config is
 `conductor/server/conductor.properties`. Postgres runs with TCP keepalives (10 s idle, 3 probes 5 s
 apart) and `idle_in_transaction_session_timeout=60s`, so that a server killed mid-transaction
-doesn't hold row locks for the OS default of ~2 h (see `ISSUES.md`). The server entrypoint (bash) restarts
+doesn't hold row locks for the OS default of ~2 h (see `ISSUES.md`), and the servers' JDBC URL sets
+`connectTimeout`, `loginTimeout` and `socketTimeout`, since pgjdbc has none by default and a login to
+a restarted Postgres's old address otherwise hangs for 15+ minutes. The server entrypoint (bash) restarts
 the JVM only after a status-1 exit, which is how it fails to start (for example, Postgres was
 down); any other exit, such as a crash, is final and reported.
 
@@ -27,7 +29,7 @@ outputs a unique value, so each output can be traced to the update that sent it.
 
 | Property | Checks |
 | --- | --- |
-| an acknowledged workflow is never lost | a started workflow never reads as 404 |
+| an acknowledged workflow is never lost | a workflow whose start returned 200 never reads as 404 |
 | a finished workflow's status never changes | once seen terminal, a later read shows the same status (not reopened) |
 | terminating a completed workflow is refused | `DELETE /workflow/{id}` never succeeds after the workflow was seen COMPLETED |
 | a terminated workflow stays terminated | after an acknowledged terminate |
@@ -39,23 +41,23 @@ outputs a unique value, so each output can be traced to the update that sent it.
 | a task is scheduled only after the task before it completes | per workflow definition |
 | a join completes only after every branch completes | |
 | a completed workflow's output matches its completed tasks | per workflow definition |
-| every task of a completed workflow is finished | |
+| every task of a finished workflow is finished | no SCHEDULED or IN_PROGRESS task in a terminal workflow |
 | a polled task is handed out in progress | |
 
 **Property variants.** Known issues (`ISSUES.md`) break several of these for workflows the driver
 retried or restarted, or that it (or a parent's or child's) terminate touched. Those workflows
-report under the same property name with ", after a retry or restart" or ", after a terminate"
-appended; tasks left open in workflows the decider ended report with ", after it failed or timed
+report under the same property name with ", after a retry or restart" (any retry, restart or
+rerun) or ", after a terminate" appended; tasks left open in workflows the decider ended report with ", after it failed or timed
 out"; and workflows still unfinished after the eventually's drain report with ", with no tasks
 scheduled", ", with a JOIN whose branches all completed", ", with every task finished" or
 ", after a retry or restart" when they match those known causes. The
-main properties stay free to catch other causes. The driver sends at most one
-retry or restart at a time per workflow (concurrent retries are a known issue).
+main properties stay free to catch other causes. The driver sends at most one retry, restart or
+rerun at a time per workflow (concurrent retries are a known issue).
 
 The **eventually** (a rare rule) stops faults, waits for both servers, then works every remaining
 task, signals waits and resumes paused workflows, and asserts: *the servers serve requests again
 once faults stop*, *every workflow finishes once faults stop*, *every task of a finished workflow
-is finished once faults stop*, and *every sub-workflow belongs to a sub-workflow task of its
+is finished once faults stop*, *every sub-workflow belongs to a sub-workflow task of its
 parent*, and *the search index agrees with the store once faults stop* (status of every finished
 workflow, via `GET /api/workflow/search`). Then it exits, ending the timeline.
 
