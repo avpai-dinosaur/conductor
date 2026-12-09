@@ -5,7 +5,8 @@ Each is one root cause. Trackers searched for duplicates: `conductor-oss/conduct
 (open and closed). The git origin's own tracker (`avpai-dinosaur/conductor` on
 github.int.exe.xyz) could not be searched from this machine, so status there is **unchecked**.
 
-Runs referenced below are on the `orbitinghail` tenant.
+Runs referenced below are on the `orbitinghail` tenant. Source line numbers refer to the base commit
+`40f8cb976` (the `antithesis-workload` branch adds assertion lines, so its numbers are a few higher).
 
 | # | Issue | Upstream status | Standalone reproducer |
 | --- | --- | --- | --- |
@@ -761,6 +762,7 @@ write order, in terminate.
 
 * Representative: `aw_linear` `c066892e-...`, started on conductor2 (thread `exec-10`) at about vtime 185.9. At 191.97 `scheduleTask` → `createTasks` failed with Hikari pool exhaustion ("total=10, active=10, waiting=13"), logging "Execution terminated of workflow: aw_linear.1/c066892e...". The cancel wrote `t1` `CANCELED` (Postgres `modified_on` 22:28:17.6) and removed the decider entry; at 207.85 `updateWorkflow` timed out ("Unable to start workflow: aw_linear"), and at 212.85 the start's cleanup failed too ("Could not remove the workflowId: c066892e..."). Postgres at vtime 523 (psql at the failure moment): status `RUNNING`, `t1` `CANCELED`, no `queue_message` row. No sweeper line mentions the workflow again.
 * Same end state with a server death in between: hash `-9115269340665486406` vtime `634.613`, `aw_linear` `23a5cc21-...`: `t1` written `CANCELED` at ~378.4, conductor2 stopped before saving `TERMINATED` (container died at 384.06).
+* Through a sweeper decide too: soak run `0136e9658e1666afdb77363ceddda99e-69-0`, hash `-1795292978625203679`, `aw_fork` `17ac1249-...`: at vtime 274.22 a conductor2 sweep's `scheduleTask` failed, the terminate cancelled the tasks and removed the decider entry, and at 354.25 its `updateWorkflow` timed out; the workflow stayed `RUNNING` with no decider entry to the end of the timeline (21 failing checks).
 * Counter-example showing the order matters: on the same server, `aw_loop` `9b7a7c13`'s cancel failed at the task write (199.6), before the decider entry was removed, and the sweeper later finished it (`TERMINATED` at 335.8).
 
 </p>
