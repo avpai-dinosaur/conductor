@@ -7,6 +7,25 @@ github.int.exe.xyz) could not be searched from this machine, so status there is 
 
 Runs referenced below are on the `orbitinghail` tenant.
 
+| # | Issue | Upstream status | Standalone reproducer |
+| --- | --- | --- | --- |
+| 1 | Terminate acts on a snapshot read before the workflow lock | Related: #291 (open) covers one consequence | Yes (97/150, no faults) |
+| 2 | Terminating a parent relaunches its sub-workflow under a random id | New | No |
+| 3 | Concurrent retries schedule the same task twice | New | Yes (19/20, no faults) |
+| 4 | A server dying mid-transaction blocks every poll cluster-wide | New | Yes |
+| 5 | A decide that ends a workflow drops its in-memory task timeouts | New | Yes (3/5, no faults) |
+| 6 | A JOIN whose postpone fails is hidden for an hour | Fix proposed in PR #1857 (open) | No |
+| 7 | Restart deletes then re-creates the workflow (404s; can lose it) | New | Yes (29/30; and a loss demo) |
+| 8 | A failed terminate leaves the workflow RUNNING, never evaluated | New (same end state as #1839) | No |
+| 9 | Sub-workflow start can lose its only decider-queue entry | New | No |
+| 10 | Overlapping decides (lease expiry) schedule duplicate tasks | Related: #1835 / PR #1836 | No |
+| 11 | Search index left RUNNING when the last index write fails | Possibly the cause of #471 (open) | No |
+| 12 | Rerun from a FORK_JOIN task leaves the FORK SCHEDULED forever | New | Yes (no faults) |
+| 13 | Rerun re-dispatches superseded attempts of earlier tasks | New | Yes (no faults) |
+
+Upstream conductor-oss/conductor#1839 (workflow left RUNNING with no decider-queue entry when a
+start fails between its writes) was also hit in every run; it is not repeated here.
+
 ---
 
 # Terminating a workflow acts on a snapshot read before the workflow lock: tasks scheduled meanwhile are left running, and completed tasks are overwritten as CANCELED
